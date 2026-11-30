@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Sigmie\Analytics\Widgets;
 
 use DateTimeInterface;
+use InvalidArgumentException;
 use Sigmie\Analytics\Enums\Metric;
 use Sigmie\Query\Aggregations\Enums\CalendarInterval;
 use Sigmie\Query\Aggs;
@@ -37,13 +38,17 @@ class Retention extends Widget
 
     public function toRaw(): array
     {
+        if ($this->scopes->rejoins($this->cohortField, $this->dateField, $this->idField)) {
+            throw new InvalidArgumentException(sprintf('Retention id field [%s] is in the nested items of its cohort [%s]. The timeline between them leaves those items, and Elasticsearch cannot return to them.', $this->idField, $this->cohortField));
+        }
+
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $aggs->dateHistogram('cohorts', $this->cohortField, $this->interval, minDocCount: 1, timeZone: $this->cohortTimeZone)
+            $this->scopes->enter($aggs, $this->dateField, $this->cohortField)->dateHistogram('cohorts', $this->cohortField, $this->interval, minDocCount: 1, timeZone: $this->cohortTimeZone)
                 ->aggregate(function (Aggs $sub): void {
-                    Metric::Unique->apply($sub, 'size', $this->idField);
-                    $this->windowHistogram($sub, 'periods', $this->interval, $this->timeZone)
+                    Metric::Unique->apply($this->scopes->enter($sub, $this->cohortField, $this->idField), 'size', $this->idField);
+                    $this->windowHistogram($this->scopes->enter($sub, $this->cohortField, $this->dateField), 'periods', $this->interval, $this->timeZone)
                         ->aggregate(function (Aggs $periods): void {
-                            Metric::Unique->apply($periods, 'users', $this->idField);
+                            Metric::Unique->apply($this->scopes->enter($periods, $this->dateField, $this->idField), 'users', $this->idField);
                         });
                 });
         })->toRaw();
@@ -51,7 +56,7 @@ class Retention extends Widget
 
     public function extract(array $aggregations): array
     {
-        $cohorts = new Collection($aggregations[$this->name]['cohorts']['buckets'] ?? []);
+        $cohorts = new Collection($this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->cohortField)['cohorts']['buckets'] ?? []);
 
         return [
             'type' => 'retention',
@@ -59,12 +64,12 @@ class Retention extends Widget
             'interval' => $this->interval instanceof CalendarInterval ? $this->interval->name : $this->interval,
             'cohorts' => $cohorts->map(fn (array $cohort): array => [
                 'cohort' => $cohort['key_as_string'],
-                'size' => $cohort['size']['value'] ?? 0,
-                'periods' => (new Collection($cohort['periods']['buckets'] ?? []))
+                'size' => $this->scopes->read($cohort, $this->cohortField, $this->idField)['size']['value'] ?? 0,
+                'periods' => (new Collection($this->scopes->read($cohort, $this->cohortField, $this->dateField)['periods']['buckets'] ?? []))
                     ->filter(fn (array $bucket): bool => $bucket['key'] >= $cohort['key'])
                     ->map(fn (array $bucket): array => [
                         'label' => $bucket['key_as_string'],
-                        'value' => $bucket['users']['value'] ?? 0,
+                        'value' => $this->scopes->read($bucket, $this->dateField, $this->idField)['users']['value'] ?? 0,
                     ])
                     ->values(),
             ])->toArray(),

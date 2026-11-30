@@ -35,8 +35,9 @@ class Cumulative extends Widget
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
             $this->windowHistogram($aggs, 'series', $this->interval, $this->timeZone)
                 ->aggregate(function (Aggs $sub): void {
-                    $this->metric->apply($sub, 'metric', $this->field, $this->countedField());
-                    $sub->cumulativeSum('cumulative', $this->metric->pipelinePath('metric', $this->field));
+                    $measured = $this->measured($this->metric, $this->field);
+                    $this->metric->apply($this->scopes->enter($sub, $this->dateField, $measured), 'metric', $this->field, $this->countedField());
+                    $sub->cumulativeSum('cumulative', $this->metric->pipelinePath($this->scopes->path($this->dateField, $measured).'metric', $this->field));
                 });
         })->toRaw();
     }
@@ -48,7 +49,7 @@ class Cumulative extends Widget
         return [
             'type' => 'cumulative',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
+            'field' => $this->measured($this->metric, $this->field),
             'interval' => $this->interval instanceof CalendarInterval ? $this->interval->name : $this->interval,
             'series' => $buckets->map(fn (array $bucket): array => [
                 'label' => $bucket['key_as_string'],

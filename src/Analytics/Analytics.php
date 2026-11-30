@@ -33,6 +33,7 @@ use Sigmie\Analytics\Widgets\Widget;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Mappings\Properties;
 use Sigmie\Mappings\Types\Date;
+use Sigmie\Mappings\Types\Nested;
 use Sigmie\Mappings\Types\Text;
 use Sigmie\Mappings\Types\Type;
 use Sigmie\Parse\FilterParser;
@@ -79,6 +80,13 @@ class Analytics implements MultiSearchable
      * @var list<QueryClause>
      */
     protected array $filterQueries = [];
+
+    /**
+     * The filter string of each widget, by widget name.
+     *
+     * @var array<string, string>
+     */
+    protected array $widgetFilters = [];
 
     protected DateTimeImmutable $from;
 
@@ -526,6 +534,8 @@ class Analytics implements MultiSearchable
             $widget->filter($resolved);
         }
 
+        $this->widgetFilters[$widget->name()] = is_string($filter) ? $filter : '';
+
         return $this->add($widget);
     }
 
@@ -663,7 +673,8 @@ class Analytics implements MultiSearchable
             ->size(0)
             ->aggregate(function (Aggs $aggs): void {
                 $millisecondBounds = $this->timelineUsesMilliseconds();
-                foreach ($this->widgets as $widget) {
+                foreach ($this->widgets as $name => $widget) {
+                    $widget->scopes($this->scopes($this->widgetFilters[$name]));
                     $aggs->add($millisecondBounds ? $widget->withMillisecondBounds() : $widget);
                 }
             });
@@ -687,6 +698,10 @@ class Analytics implements MultiSearchable
      */
     protected function resolveWindow(Period|array|null $window): array
     {
+        if ($this->nestedFieldOf($this->dateField) instanceof Type) {
+            throw new InvalidArgumentException(sprintf('Analytics timeline [%s] is inside nested documents. The timeline must be a date field of the document.', $this->dateField));
+        }
+
         [$from, $to] = match (true) {
             $window === null => [$this->from, $this->to],
             $window instanceof Period => $window->resolve(new DateTimeImmutable('now', new DateTimeZone($this->timeZone ?? 'UTC'))),
@@ -760,6 +775,34 @@ class Analytics implements MultiSearchable
         return [WindowBound::withRemainder($previousFrom, $remainder - $carry * 1000), $previousTo];
     }
 
+    /**
+     * Where the fields of a widget live, and the items of each nested field that its filter
+     * strings admit. A positive clause on the fields of a nested field narrows its items, as it
+     * does for facets. A query object cannot be split, so it selects documents only.
+     */
+    private function scopes(string $widgetFilter): Scopes
+    {
+        $this->resolvedProperties ??= $this->properties->get();
+
+        $nested = array_values(array_filter(
+            $this->resolvedProperties->fieldsOfType(Nested::class)->keys(),
+            fn (string $path): bool => $this->resolvedProperties->get($path)?->nestedPath() === null,
+        ));
+        $filters = array_filter([$this->filters, $widgetFilter], fn (string $filter): bool => $filter !== '');
+        $parser = new FilterParser($this->resolvedProperties);
+
+        $items = [];
+        foreach ($filters === [] ? [] : $nested as $path) {
+            $items[$path] = new Boolean;
+
+            foreach ($filters as $filter) {
+                $items[$path]->filter()->query($parser->nestedFacetFilters(null, $filter, $path)[$path]);
+            }
+        }
+
+        return new Scopes($nested, $items);
+    }
+
     protected function add(Widget $widget): static
     {
         $this->widgets[$widget->name()] = $widget;
@@ -774,7 +817,7 @@ class Analytics implements MultiSearchable
      */
     protected function metricField(Metric $metric, string $field): string
     {
-        // Resolved first, so a nested field is rejected even when the count only tests that it exists.
+        // Resolved first, so a field too deep in nested documents is rejected even when the count only tests that it exists.
         $aggregatable = $this->aggregatableField($field);
 
         return $this->countedText($metric, $field) === null ? $aggregatable : '';
@@ -851,17 +894,34 @@ class Analytics implements MultiSearchable
 
         $this->resolvedProperties ??= $this->properties->get();
 
-        $type = $this->resolvedProperties->get($field);
-
-        // A top-level aggregation sees no value of a nested document, so it would report 0.
-        if ($type?->nestedPath() !== null) {
-            throw new InvalidArgumentException(sprintf('Analytics field [%s] is inside nested documents.', $field));
+        if ($this->nestedFieldOf($field)?->nestedPath() !== null) {
+            throw new InvalidArgumentException(sprintf('Analytics field [%s] is in nested documents inside other nested documents. Widgets read one nested level.', $field));
         }
+
+        $type = $this->resolvedProperties->get($field);
 
         if ($type instanceof Text) {
             return $type->keywordName() ?? $field;
         }
 
         return $field;
+    }
+
+    /**
+     * The innermost nested field that holds $field. The path decides, not the mapped type: a
+     * sub-field such as `.keyword`, and a field that the mapping does not list, are still in the
+     * items of the nested field that their path starts with.
+     */
+    private function nestedFieldOf(string $field): ?Type
+    {
+        $this->resolvedProperties ??= $this->properties->get();
+
+        $paths = array_filter(
+            $this->resolvedProperties->fieldsOfType(Nested::class)->keys(),
+            fn (string $path): bool => str_starts_with($field, $path.'.'),
+        );
+
+        // Each path is a prefix of the next, so the greatest is the innermost.
+        return $paths === [] ? null : $this->resolvedProperties->get(max($paths));
     }
 }

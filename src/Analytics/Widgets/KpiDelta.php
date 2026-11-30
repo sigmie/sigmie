@@ -38,7 +38,7 @@ class KpiDelta extends Widget
 
     public function toRaw(): array
     {
-        $metric = fn (Aggs $aggs) => $this->metric->apply($aggs, 'metric', $this->field, $this->countedField());
+        $metric = fn (Aggs $aggs) => $this->metric->apply($this->scopes->enter($aggs, $this->dateField, $this->measured($this->metric, $this->field)), 'metric', $this->field, $this->countedField());
         $current = $this->scoped('current', $this->from, $this->to, $metric);
         $previous = $this->scoped('previous', $this->previousFrom, $this->previousTo, $metric);
 
@@ -53,8 +53,9 @@ class KpiDelta extends Widget
     public function extract(array $aggregations): array
     {
         $bucket = $aggregations[$this->name] ?? [];
-        $current = $this->metric->extract($bucket['current']['metric'] ?? []);
-        $previous = $this->metric->extract($bucket['previous']['metric'] ?? []);
+        $measured = $this->measured($this->metric, $this->field);
+        $current = $this->metric->extract($this->scopes->read($bucket['current'] ?? [], $this->dateField, $measured)['metric'] ?? []);
+        $previous = $this->metric->extract($this->scopes->read($bucket['previous'] ?? [], $this->dateField, $measured)['metric'] ?? []);
 
         $change = null;
         if ($previous !== null && $previous != 0.0 && $current !== null) {
@@ -69,7 +70,7 @@ class KpiDelta extends Widget
         return [
             'type' => 'kpi_delta',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
+            'field' => $measured,
             'value' => $current,
             'previous' => $previous,
             'change_pct' => $change,

@@ -32,19 +32,20 @@ class Kpi extends Widget
             $this->name,
             $this->from,
             $this->to,
-            fn (Aggs $aggs) => $this->metric->apply($aggs, 'metric', $this->field, $this->countedField()),
+            fn (Aggs $aggs) => $this->metric->apply($this->scopes->enter($aggs, $this->dateField, $this->measured($this->metric, $this->field)), 'metric', $this->field, $this->countedField()),
         )->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
         $bucket = $aggregations[$this->name] ?? [];
+        $measured = $this->measured($this->metric, $this->field);
 
         return [
             'type' => 'kpi',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
-            'value' => $this->metric->extract($bucket['metric'] ?? []),
+            'field' => $measured,
+            'value' => $this->metric->extract($this->scopes->read($bucket, $this->dateField, $measured)['metric'] ?? []),
             'count' => $bucket['doc_count'] ?? 0,
         ];
     }

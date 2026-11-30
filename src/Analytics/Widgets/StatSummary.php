@@ -27,13 +27,13 @@ class StatSummary extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $aggs->stats('stats', $this->field);
+            $this->scopes->enter($aggs, $this->dateField, $this->field)->stats('stats', $this->field);
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
-        $stats = $aggregations[$this->name]['stats'] ?? [];
+        $stats = $this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->field)['stats'] ?? [];
 
         $summary = [
             'type' => 'stats',

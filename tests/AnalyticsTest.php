@@ -35,6 +35,7 @@ use Sigmie\Query\Aggregations\Enums\CalendarInterval;
 use Sigmie\Query\NewQuery;
 use Sigmie\Query\Queries\Term\Range;
 use Sigmie\Query\Queries\Term\Term;
+use Sigmie\Query\Queries\Text\Nested as NestedQuery;
 use Sigmie\Query\Search;
 use Sigmie\Sigmie;
 use Sigmie\SigmieIndex;
@@ -1626,35 +1627,236 @@ class AnalyticsTest extends TestCase
     /**
      * @test
      */
-    public function a_field_inside_nested_documents_is_rejected(): void
+    public function a_field_that_one_chain_of_nested_aggregations_cannot_read_is_rejected(): void
     {
         $props = new NewProperties;
         $props->date('created_at');
-        $props->nested('items', function (NewProperties $items): void {
-            $items->keyword('sku');
-            $items->number('qty');
-            $items->text('note');
-            $items->date('shipped_at');
-            $items->geoPoint('warehouse');
+        $props->keyword('plan');
+        $props->nested('tickets', function (NewProperties $tickets): void {
+            $tickets->keyword('category');
+            $tickets->keyword('agent');
+            $tickets->number('hours');
+            $tickets->date('opened_at');
+            $tickets->nested('replies', function (NewProperties $replies): void {
+                $replies->number('minutes');
+                $replies->text('message')->keyword();
+            });
         });
-        $analytics = fn (): Analytics => $this->sigmie->analytics('orders', 'created_at')->properties($props);
+        $props->nested('subscriptions', fn (NewProperties $subscriptions): Keyword => $subscriptions->keyword('product'));
 
-        $rejected = 0;
+        $analytics = fn (string $timeline = 'created_at'): Analytics => $this->sigmie->analytics('customers', $timeline)->properties($props);
+
+        $messages = [];
         foreach ([
-            fn (): Analytics => $analytics()->breakdown('skus', 'items.sku', Metric::Count),
-            fn (): Analytics => $analytics()->kpi('qty', Metric::Sum, 'items.qty'),
-            fn (): Analytics => $analytics()->kpi('notes', Metric::Count, 'items.note'),
-            fn (): Analytics => $analytics()->retention('cohorts', 'items.shipped_at', 'items.sku'),
-            fn (): Analytics => $analytics()->geo('map', 'items.warehouse'),
-        ] as $nested) {
+            fn (): Analytics => $analytics()->kpi('minutes', Metric::Sum, 'tickets.replies.minutes'),
+            fn (): Analytics => $analytics()->kpi('replies', Metric::Count, 'tickets.replies.message.keyword'),
+            fn (): Analytics => $analytics('tickets.opened_at')->kpi('tickets', Metric::Count),
+            fn (): Analytics => $analytics('tickets.closed_at')->kpi('tickets', Metric::Count),
+            fn (): array => $analytics()->multiBreakdown('pairs', ['plan', 'tickets.category'], Metric::Count)->toMultiSearch(),
+            fn (): array => $analytics()->unionBreakdown('labels', ['tickets.category', 'subscriptions.product'], Metric::Count)->toMultiSearch(),
+            fn (): array => $analytics()->groupedTrend('hours', Metric::Sum, 'tickets.hours', 'tickets.category')->toMultiSearch(),
+            fn (): array => $analytics()->heatmap('hours', 'tickets.category', 'plan', Metric::Sum, 'tickets.hours')->toMultiSearch(),
+            fn (): array => $analytics()->retention('cohorts', 'tickets.opened_at', 'tickets.agent')->toMultiSearch(),
+        ] as $widget) {
             try {
-                $nested();
-            } catch (InvalidArgumentException) {
-                $rejected++;
+                $widget();
+            } catch (InvalidArgumentException $e) {
+                $messages[] = $e->getMessage();
             }
         }
 
-        $this->assertSame(5, $rejected);
+        $this->assertSame([
+            'Analytics field [tickets.replies.minutes] is in nested documents inside other nested documents. Widgets read one nested level.',
+            'Analytics field [tickets.replies.message.keyword] is in nested documents inside other nested documents. Widgets read one nested level.',
+            'Analytics timeline [tickets.opened_at] is inside nested documents. The timeline must be a date field of the document.',
+            'Analytics timeline [tickets.closed_at] is inside nested documents. The timeline must be a date field of the document.',
+            'Multi breakdown fields [plan, tickets.category] are not in the same documents. One multi_terms aggregation reads the fields of one document or of one nested item.',
+            'Union breakdown fields [tickets.category, subscriptions.product] are not in the same documents. One terms aggregation reads the fields of one document or of one nested item.',
+            'Grouped trend field [tickets.hours] is in the nested items of its group [tickets.category]. The timeline between them leaves those items, and Elasticsearch cannot return to them.',
+            'Heatmap field [tickets.hours] is in the nested items of its row [tickets.category]. The column [plan] between them leaves those items, and Elasticsearch cannot return to them.',
+            'Retention id field [tickets.agent] is in the nested items of its cohort [tickets.opened_at]. The timeline between them leaves those items, and Elasticsearch cannot return to them.',
+        ], $messages);
+    }
+
+    /**
+     * @test
+     */
+    public function a_kpi_measures_nested_items_and_a_filter_narrows_them(): void
+    {
+        $index = $this->createCustomersIndex();
+        $analytics = fn (): Analytics => $index->analytics('created_at', $this->date('2024-01-01'), $this->date('2024-01-04'));
+
+        $all = $analytics()
+            ->kpi('hours', Metric::Sum, 'tickets.hours')
+            ->kpi('customers', Metric::Count)
+            ->kpi('tickets', Metric::Count, 'tickets.category')
+            ->kpi('open_hours', Metric::Sum, 'tickets.hours', filter: "tickets.status:'open'")
+            ->kpi('hours_without_open', Metric::Sum, 'tickets.hours', filter: "NOT tickets.status:'open'")
+            ->kpi('open_or_starter_hours', Metric::Sum, 'tickets.hours', filter: "tickets.status:'open' OR plan:'starter'")
+            ->get();
+        $open = $analytics()->filters("tickets.status:'open'")->kpi('hours', Metric::Sum, 'tickets.hours')->get();
+        $openQuery = $analytics()
+            ->filterQuery(new NestedQuery('tickets', new Term('tickets.status', 'open')))
+            ->kpi('hours', Metric::Sum, 'tickets.hours')
+            ->get();
+
+        $this->assertEquals(11, $all['hours']['value']);
+        $this->assertSame(3, $all['customers']['value']);
+        $this->assertSame(4, $all['tickets']['value']);
+        $this->assertEquals(3, $all['open_hours']['value']);
+        $this->assertEquals(5, $all['hours_without_open']['value']);
+        $this->assertEquals(11, $all['open_or_starter_hours']['value']);
+        $this->assertEquals(3, $open['hours']['value']);
+        $this->assertSame(1, $open['hours']['count']);
+        $this->assertEquals(6, $openQuery['hours']['value']);
+    }
+
+    /**
+     * @test
+     */
+    public function a_breakdown_by_a_nested_field_counts_documents_and_reads_parent_and_item_values(): void
+    {
+        $index = $this->createCustomersIndex();
+        $analytics = fn (): Analytics => $index->analytics('created_at', $this->date('2024-01-01'), $this->date('2024-01-04'));
+        $values = fn (array $widget): array => array_column($widget['rows'], 'value', 'key');
+
+        $result = $analytics()
+            ->breakdown('customers', 'tickets.category', Metric::Count)
+            ->breakdown('mrr', 'tickets.category', Metric::Sum, 'mrr')
+            ->breakdown('hours', 'tickets.category', Metric::Sum, 'tickets.hours')
+            ->breakdown('subscriptions', 'tickets.category', Metric::Sum, 'subscriptions.amount')
+            ->breakdown('mrr_ascending', 'tickets.category', Metric::Sum, 'mrr', direction: 'asc')
+            ->breakdown('average_hours', 'tickets.category', Metric::Avg, 'tickets.hours')
+            ->breakdown('customer_hours', 'plan', Metric::Sum, 'tickets.hours', direction: 'asc')
+            ->get();
+        $open = $analytics()
+            ->filters("tickets.status:'open'")
+            ->breakdown('customers', 'tickets.category', Metric::Count)
+            ->breakdown('hours', 'tickets.category', Metric::Sum, 'tickets.hours')
+            ->get();
+
+        $this->assertSame(['billing' => 2, 'bug' => 1], $values($result['customers']));
+        $this->assertSame(['billing' => 3, 'bug' => 1], array_column($result['customers']['rows'], 'count', 'key'));
+        $this->assertEquals(['billing' => 120, 'bug' => 100], $values($result['mrr']));
+        $this->assertEquals(['billing' => 10, 'bug' => 1], $values($result['hours']));
+        $this->assertEquals(['billing' => 45, 'bug' => 30], $values($result['subscriptions']));
+        $this->assertSame(['bug', 'billing'], array_column($result['mrr_ascending']['rows'], 'key'));
+        $this->assertSame(['billing', 'bug'], array_column($result['average_hours']['rows'], 'key'));
+        $this->assertEquals(['starter' => 5, 'enterprise' => 6], $values($result['customer_hours']));
+        $this->assertSame(['billing' => 1, 'bug' => 1], $values($open['customers']));
+        $this->assertEquals(['billing' => 2, 'bug' => 1], $values($open['hours']));
+    }
+
+    /**
+     * @test
+     */
+    public function every_widget_reads_fields_of_nested_items(): void
+    {
+        $index = $this->createCustomersIndex();
+        $values = fn (array $rows, string $key = 'key'): array => array_column($rows, 'value', $key);
+        $cells = fn (array $heatmap): array => array_map(fn (array $row): array => array_column($row['cells'], 'value', 'key'), array_column($heatmap['rows'], null, 'key'));
+
+        $result = $index->analytics('created_at', $this->date('2024-01-01'), $this->date('2024-01-04'))
+            ->kpiDelta('hours_delta', Metric::Sum, 'tickets.hours', window: [$this->date('2024-01-02'), $this->date('2024-01-04')])
+            ->trend('hours_per_day', Metric::Sum, 'tickets.hours', CalendarInterval::Day)
+            ->cumulative('hours_to_date', Metric::Sum, 'tickets.hours', CalendarInterval::Day)
+            ->cumulative('tickets_to_date', Metric::Count, 'tickets.category', CalendarInterval::Day)
+            ->groupedTrend('mrr_per_category', Metric::Sum, 'mrr', 'tickets.category', CalendarInterval::Day)
+            ->groupedTrend('customers_per_category', Metric::Count, '', 'tickets.category', CalendarInterval::Day)
+            ->multiBreakdown('hours_per_pair', ['tickets.category', 'tickets.status'], Metric::Sum, 'tickets.hours')
+            ->multiBreakdown('customers_per_pair', ['tickets.category', 'tickets.status'], Metric::Count)
+            ->unionBreakdown('customers_per_label', ['tickets.category', 'tickets.status'], Metric::Count)
+            ->unionBreakdown('hours_per_label', ['tickets.category', 'tickets.status'], Metric::Sum, 'tickets.hours')
+            ->distribution('hours_spread', 'tickets.hours', 2)
+            ->histogramMetric('mrr_by_hours', 'tickets.hours', 2, Metric::Sum, 'mrr')
+            ->histogramMetric('hours_by_mrr', 'mrr', 50, Metric::Sum, 'tickets.hours')
+            ->groupedMetrics('categories', 'tickets.category', [
+                ['key' => 'customers', 'metric' => Metric::Count],
+                ['key' => 'mrr', 'metric' => Metric::Sum, 'field' => 'mrr'],
+                ['key' => 'hours', 'metric' => Metric::Sum, 'field' => 'tickets.hours'],
+            ], sortMetric: 'mrr', direction: 'asc')
+            ->percentiles('hours_percentiles', 'tickets.hours', [0, 50, 100])
+            ->stats('hours_stats', 'tickets.hours')
+            ->heatmap('hours_per_cell', 'tickets.category', 'tickets.status', Metric::Sum, 'tickets.hours')
+            ->heatmap('customers_per_plan', 'tickets.category', 'plan')
+            ->retention('ticket_cohorts', 'tickets.opened_at', 'customer', CalendarInterval::Day)
+            ->geo('customers_per_area', 'tickets.location', precision: 3)
+            ->geo('hours_per_area', 'tickets.location', precision: 3, metric: Metric::Sum, metricField: 'tickets.hours')
+            ->funnel('steps', ['customers' => 'mrr>0', 'open' => "tickets.status:'open'"])
+            ->get();
+
+        $this->assertEquals(5, $result['hours_delta']['value']);
+        $this->assertEquals(6, $result['hours_delta']['previous']);
+        $this->assertSame(-16.67, $result['hours_delta']['change_pct']);
+        $this->assertEquals([6, 5, 0], array_column($result['hours_per_day']['series'], 'value'));
+        $this->assertEquals([6, 11, 11], array_column($result['hours_to_date']['series'], 'value'));
+        $this->assertEquals([3, 4, 4], array_column($result['tickets_to_date']['series'], 'value'));
+        $this->assertEquals(['billing' => [100, 20, 0], 'bug' => [100, 0, 0]], array_map(
+            fn (array $series): array => array_column($series, 'value'),
+            array_column($result['mrr_per_category']['groups'], 'series', 'group'),
+        ));
+        $this->assertSame(['billing' => [1, 1, 0], 'bug' => [1, 0, 0]], array_map(
+            fn (array $series): array => array_column($series, 'value'),
+            array_column($result['customers_per_category']['groups'], 'series', 'group'),
+        ));
+        $this->assertEquals(['billing / closed' => 8, 'billing / open' => 2, 'bug / open' => 1], $values($result['hours_per_pair']['rows'], 'label'));
+        $this->assertEqualsCanonicalizing(['billing / closed' => 2, 'billing / open' => 1, 'bug / open' => 1], $values($result['customers_per_pair']['rows'], 'label'));
+        $this->assertEqualsCanonicalizing(['billing' => 2, 'closed' => 2, 'open' => 1, 'bug' => 1], $values($result['customers_per_label']['rows']));
+        $this->assertEquals(['billing' => 10, 'closed' => 8, 'open' => 3, 'bug' => 1], $values($result['hours_per_label']['rows']));
+        $this->assertSame([1, 2, 1], array_column($result['hours_spread']['buckets'], 'count'));
+        $this->assertEquals([100, 100, 20], array_column($result['mrr_by_hours']['series'], 'value'));
+        $this->assertEquals([5, 0, 6], array_column($result['hours_by_mrr']['series'], 'value'));
+        $this->assertSame(['bug', 'billing'], array_column($result['categories']['rows'], 'key'));
+        $this->assertEquals([
+            'bug' => ['customers' => 1, 'mrr' => 100, 'hours' => 1],
+            'billing' => ['customers' => 2, 'mrr' => 120, 'hours' => 10],
+        ], array_column($result['categories']['rows'], 'metrics', 'key'));
+        $this->assertEquals(1, $result['hours_percentiles']['percentiles'][0]);
+        $this->assertGreaterThanOrEqual(2, $result['hours_percentiles']['percentiles'][50]);
+        $this->assertLessThanOrEqual(3, $result['hours_percentiles']['percentiles'][50]);
+        $this->assertEquals(5, $result['hours_percentiles']['percentiles'][100]);
+        $this->assertEquals(['type' => 'stats', 'field' => 'tickets.hours', 'count' => 4, 'min' => 1, 'max' => 5, 'avg' => 2.75, 'sum' => 11], $result['hours_stats']);
+        $this->assertEquals(['billing' => ['closed' => 8, 'open' => 2], 'bug' => ['open' => 1]], $cells($result['hours_per_cell']));
+        $this->assertSame(['billing' => ['enterprise' => 1, 'starter' => 1], 'bug' => ['enterprise' => 1]], $cells($result['customers_per_plan']));
+        $this->assertSame([[1, [1, 0, 0]], [2, [1, 0]]], array_map(
+            fn (array $cohort): array => [$cohort['size'], array_column($cohort['periods'], 'value')],
+            $result['ticket_cohorts']['cohorts'],
+        ));
+        $this->assertSame(['u33' => 2, 'u09' => 1], $values($result['customers_per_area']['buckets'], 'geohash'));
+        $this->assertEquals(['u33' => 10, 'u09' => 1], $values($result['hours_per_area']['buckets'], 'geohash'));
+        $this->assertSame([3, 1], array_column($result['steps']['steps'], 'count'));
+    }
+
+    private function createCustomersIndex(): SigmieIndex
+    {
+        return $this->indexWith(function (NewProperties $props): void {
+            $props->date('created_at');
+            $props->keyword('customer');
+            $props->keyword('plan');
+            $props->number('mrr');
+            $props->nested('tickets', function (NewProperties $tickets): void {
+                $tickets->keyword('category');
+                $tickets->keyword('status');
+                $tickets->keyword('agent');
+                $tickets->number('hours');
+                $tickets->date('opened_at');
+                $tickets->geoPoint('location');
+            });
+            $props->nested('subscriptions', function (NewProperties $subscriptions): void {
+                $subscriptions->keyword('product');
+                $subscriptions->number('amount');
+            });
+        }, [
+            new Document(['created_at' => '2024-01-01', 'customer' => 'c1', 'plan' => 'enterprise', 'mrr' => 100, 'tickets' => [
+                ['category' => 'billing', 'status' => 'open', 'agent' => 'ann', 'hours' => 2, 'opened_at' => '2024-01-01', 'location' => ['lat' => 52.52, 'lon' => 13.40]],
+                ['category' => 'billing', 'status' => 'closed', 'agent' => 'bob', 'hours' => 3, 'opened_at' => '2024-01-02', 'location' => ['lat' => 52.52, 'lon' => 13.40]],
+                ['category' => 'bug', 'status' => 'open', 'agent' => 'ann', 'hours' => 1, 'opened_at' => '2024-01-02', 'location' => ['lat' => 48.86, 'lon' => 2.35]],
+            ], 'subscriptions' => [['product' => 'crm', 'amount' => 30]]]),
+            new Document(['created_at' => '2024-01-02', 'customer' => 'c2', 'plan' => 'starter', 'mrr' => 20, 'tickets' => [
+                ['category' => 'billing', 'status' => 'closed', 'agent' => 'bob', 'hours' => 5, 'opened_at' => '2024-01-02', 'location' => ['lat' => 52.52, 'lon' => 13.40]],
+            ], 'subscriptions' => [['product' => 'crm', 'amount' => 10], ['product' => 'bi', 'amount' => 5]]]),
+            new Document(['created_at' => '2024-01-03', 'customer' => 'c3', 'plan' => 'enterprise', 'mrr' => 50, 'tickets' => [], 'subscriptions' => [['product' => 'bi', 'amount' => 7]]]),
+        ]);
     }
 
     private function createTimedIndex(array $docs): SigmieIndex
