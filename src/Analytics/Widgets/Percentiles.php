@@ -31,13 +31,13 @@ class Percentiles extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $aggs->percentiles('metric', $this->field, $this->percents);
+            $this->scopes->enter($aggs, $this->dateField, $this->field)->percentiles('metric', $this->field, $this->percents);
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
-        $values = $aggregations[$this->name]['metric']['values'] ?? [];
+        $values = $this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->field)['metric']['values'] ?? [];
 
         $byPercent = [];
 

@@ -664,9 +664,11 @@ class FilterParser extends Parser
         return $this->facetFilterMasked($field, $this->normalizeWhitespace($this->maskQuotedValues($filterString)));
     }
 
-    private function facetFilterMasked(Type $field, string $filterString): Boolean
+    private function facetFilterMasked(?Type $field, string $filterString): Boolean
     {
-        $this->facetField = $field;
+        if ($field instanceof Type) {
+            $this->facetField = $field;
+        }
 
         try {
             return $this->parseMasked($filterString);
@@ -675,12 +677,16 @@ class FilterParser extends Parser
         }
     }
 
-    /** @return array<string, bool> Filters keyed by their aggregation scope. */
-    public function nestedFacetFilters(Type $field, string $filterString, string $path): array
+    /**
+     * Without a facet field, no clause is ignored.
+     *
+     * @return array<string, Query> Filters keyed by their aggregation scope.
+     */
+    public function nestedFacetFilters(?Type $field, string $filterString, string $path): array
     {
         $masked = $this->normalizeWhitespace($this->maskQuotedValues($filterString));
         if ($masked === '') {
-            return [$path => $this->facetFilter($field, '')];
+            return [$path => $this->facetFilterMasked($field, '')];
         }
 
         $tokens = $this->splitTopLevel($masked);

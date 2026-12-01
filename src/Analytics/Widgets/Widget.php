@@ -7,6 +7,8 @@ namespace Sigmie\Analytics\Widgets;
 use DateTimeImmutable;
 use DateTimeInterface;
 use DateTimeZone;
+use Sigmie\Analytics\Enums\Metric;
+use Sigmie\Analytics\Scopes;
 use Sigmie\Analytics\WindowBound;
 use Sigmie\Index\Contracts\Normalizer;
 use Sigmie\Mappings\Types\Boolean as BooleanField;
@@ -45,6 +47,8 @@ abstract class Widget implements ToRaw
      */
     protected ?Query $filter = null;
 
+    protected Scopes $scopes;
+
     private bool $millisecondBounds = false;
 
     private ?string $countedField = null;
@@ -63,6 +67,7 @@ abstract class Widget implements ToRaw
         $this->name = $name === '' ? '%' : strtr($name, [
             '%' => '%25', '[' => '%5B', ']' => '%5D', '>' => '%3E',
         ]);
+        $this->scopes = new Scopes;
     }
 
     public function name(): string
@@ -78,6 +83,16 @@ abstract class Widget implements ToRaw
     public function filter(Query $filter): static
     {
         $this->filter = $filter;
+
+        return $this;
+    }
+
+    /**
+     * Where the fields of this widget live, and the nested items its filters admit.
+     */
+    public function scopes(Scopes $scopes): static
+    {
+        $this->scopes = $scopes;
 
         return $this;
     }
@@ -110,6 +125,14 @@ abstract class Widget implements ToRaw
     protected function countedField(): string
     {
         return $this->countedField ?? $this->dateField;
+    }
+
+    /**
+     * The field $metric reads: a count without a field reads the counted field.
+     */
+    protected function measured(Metric $metric, string $field): string
+    {
+        return $metric->resultField($field, $this->countedField());
     }
 
     abstract public function toRaw(): array;

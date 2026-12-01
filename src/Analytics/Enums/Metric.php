@@ -7,7 +7,6 @@ namespace Sigmie\Analytics\Enums;
 use Sigmie\Query\Aggregations\Bucket\MultiTerms;
 use Sigmie\Query\Aggregations\Bucket\Terms;
 use Sigmie\Query\Aggregations\Bucket\UnionTerms;
-use Sigmie\Query\Aggregations\Metrics\Max;
 use Sigmie\Query\Aggs;
 use Sigmie\Query\Queries\Term\Exists;
 
@@ -100,26 +99,41 @@ enum Metric: string
         return $this === self::Median ? $name.'.50' : $name;
     }
 
-    public function rank(Terms|MultiTerms|UnionTerms $terms, string $name, string $field, string $direction, string $presence = 'metric_present'): void
+    /**
+     * Add the flag that ranks an empty bucket last, next to the metric, when ranking by the metric
+     * needs it. Elasticsearch ranks empty buckets by a metric-specific sentinel (NaN or infinity).
+     */
+    public function presence(Aggs $aggs, string $field, string $direction, string $name = 'metric_present'): void
+    {
+        if ($this->ranksEmptyFirst($direction)) {
+            $aggs->max($name, $field)->script('1');
+        }
+    }
+
+    /**
+     * Order $terms by the metric $name, and by its {@see presence()} flag first when it has one.
+     */
+    public function rank(Terms|MultiTerms|UnionTerms $terms, string $name, string $direction, string $presence = 'metric_present'): void
     {
         $key = $this->orderKey($name);
 
-        $missingFirst = match ($this) {
-            self::Avg, self::Min, self::Median => $direction === 'desc',
-            self::Max => $direction === 'asc',
-            default => false,
-        };
-
-        if (! $missingFirst) {
+        if (! $this->ranksEmptyFirst($direction)) {
             $terms->order($key, $direction);
 
             return;
         }
 
-        // Elasticsearch ranks empty buckets by a metric-specific sentinel (NaN or infinity).
         // Every measured group has the same primary key, regardless of its population.
-        $terms->aggregate(fn (Aggs $aggs): Max => $aggs->max($presence, $field)->script('1'));
         $terms->orderBy([$presence => 'desc', $key => $direction]);
+    }
+
+    private function ranksEmptyFirst(string $direction): bool
+    {
+        return match ($this) {
+            self::Avg, self::Min, self::Median => $direction === 'desc',
+            self::Max => $direction === 'asc',
+            default => false,
+        };
     }
 
     public function pipelinePath(string $name, string $field): string

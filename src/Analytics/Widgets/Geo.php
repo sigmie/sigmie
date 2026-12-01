@@ -34,14 +34,15 @@ class Geo extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $aggs->geoHashGrid('grid', $this->field, $this->precision, $this->size)
-                ->aggregate(fn (Aggs $m) => $this->metric->apply($m, 'metric', $this->metricField, $this->countedField()));
+            $this->scopes->enter($aggs, $this->dateField, $this->field)->geoHashGrid('grid', $this->field, $this->precision, $this->size)
+                ->aggregate(fn (Aggs $m) => $this->metric->apply($this->scopes->enter($m, $this->field, $this->measured($this->metric, $this->metricField)), 'metric', $this->metricField, $this->countedField()));
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
-        $buckets = new Collection($aggregations[$this->name]['grid']['buckets'] ?? []);
+        $buckets = new Collection($this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->field)['grid']['buckets'] ?? []);
+        $measured = $this->measured($this->metric, $this->metricField);
 
         return [
             'type' => 'geo',
@@ -50,7 +51,7 @@ class Geo extends Widget
             'precision' => $this->precision,
             'buckets' => $buckets->map(fn (array $bucket): array => [
                 'geohash' => $bucket['key'],
-                'value' => $this->metric->extract($bucket['metric'] ?? []),
+                'value' => $this->metric->extract($this->scopes->read($bucket, $this->field, $measured)['metric'] ?? []),
                 'count' => $bucket['doc_count'] ?? 0,
             ])->toArray(),
         ];

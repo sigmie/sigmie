@@ -35,22 +35,23 @@ class Trend extends Widget
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
             $this->windowHistogram($aggs, 'series', $this->interval, $this->timeZone, $this->minDocCount)
-                ->aggregate(fn (Aggs $sub) => $this->metric->apply($sub, 'metric', $this->field, $this->countedField()));
+                ->aggregate(fn (Aggs $sub) => $this->metric->apply($this->scopes->enter($sub, $this->dateField, $this->measured($this->metric, $this->field)), 'metric', $this->field, $this->countedField()));
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
         $buckets = new Collection($aggregations[$this->name]['series']['buckets'] ?? []);
+        $measured = $this->measured($this->metric, $this->field);
 
         return [
             'type' => 'trend',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
+            'field' => $measured,
             'interval' => $this->interval instanceof CalendarInterval ? $this->interval->name : $this->interval,
             'series' => $buckets->map(fn (array $bucket): array => [
                 'label' => $bucket['key_as_string'],
-                'value' => $this->metric->extract($bucket['metric'] ?? []),
+                'value' => $this->metric->extract($this->scopes->read($bucket, $this->dateField, $measured)['metric'] ?? []),
             ])->toArray(),
         ];
     }

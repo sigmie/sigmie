@@ -31,17 +31,18 @@ class HistogramMetric extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $aggs->histogram('buckets', $this->bucketField, $this->interval, minDocCount: 1)
-                ->aggregate(fn (Aggs $sub) => $this->metric->apply($sub, 'metric', $this->field, $this->countedField()));
+            $this->scopes->enter($aggs, $this->dateField, $this->bucketField)->histogram('buckets', $this->bucketField, $this->interval, minDocCount: 1)
+                ->aggregate(fn (Aggs $sub) => $this->metric->apply($this->scopes->enter($sub, $this->bucketField, $this->measured($this->metric, $this->field)), 'metric', $this->field, $this->countedField()));
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
-        $buckets = (new Collection($aggregations[$this->name]['buckets']['buckets'] ?? []))
+        $measured = $this->measured($this->metric, $this->field);
+        $buckets = (new Collection($this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->bucketField)['buckets']['buckets'] ?? []))
             ->map(fn (array $bucket): array => [
                 'label' => $bucket['key'],
-                'value' => $this->metric->extract($bucket['metric'] ?? []),
+                'value' => $this->metric->extract($this->scopes->read($bucket, $this->bucketField, $measured)['metric'] ?? []),
                 'count' => $bucket['doc_count'] ?? 0,
             ])
             ->filter(fn (array $bucket): bool => $bucket['count'] > 0)
@@ -50,7 +51,7 @@ class HistogramMetric extends Widget
         return [
             'type' => 'histogram_metric',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
+            'field' => $measured,
             'bucket_field' => $this->bucketField,
             'interval' => $this->interval,
             'series' => array_map(fn (array $bucket): array => [

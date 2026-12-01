@@ -31,14 +31,16 @@ class Distribution extends Widget
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
             // Empty buckets count towards search.max_buckets, so one outlier can fail the
             // request. Elasticsearch returns the filled buckets and extract() adds the empty ones.
-            $aggs->histogram('buckets', $this->field, $this->interval, minDocCount: 1);
+            $this->scopes->enter($aggs, $this->dateField, $this->field)->histogram('buckets', $this->field, $this->interval, minDocCount: 1);
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
         $buckets = [];
-        foreach (Histogram::dense($aggregations[$this->name]['buckets']['buckets'] ?? [], $this->interval) as [$label, $bucket]) {
+        $histogram = $this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->field);
+
+        foreach (Histogram::dense($histogram['buckets']['buckets'] ?? [], $this->interval) as [$label, $bucket]) {
             $buckets[] = ['label' => $label, 'count' => $bucket['doc_count'] ?? 0];
         }
 

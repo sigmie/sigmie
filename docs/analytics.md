@@ -1,7 +1,7 @@
 ---
 title: Analytics
 short_description: Sigmie analytics builds Elasticsearch dashboards from KPIs, trends, ranked breakdowns, funnels, cohorts, and tables, and runs every widget in one request.
-keywords: [analytics, dashboard, trends, KPI, time series, breakdown, union breakdown, histogram, percentiles, funnel, retention, cohort, heatmap, geo, table, multi-search, AI agent]
+keywords: [analytics, dashboard, trends, KPI, time series, breakdown, nested fields, union breakdown, histogram, percentiles, funnel, retention, cohort, heatmap, geo, table, multi-search, AI agent]
 category: Features
 order: 3
 related_pages: [aggregations, facets, laravel-ai]
@@ -27,9 +27,9 @@ $dashboard = $orders->analytics('created_at')
 
 `analytics()` is a method of every [`SigmieIndex`](mappings.md). Its argument is the **timeline**, the date field that every widget filters and buckets by. The window defaults to the last 30 days.
 
-`$sigmie->analytics($indexName, $dateField)` starts the same builder without an index class. Call `properties()` on it so that filters are typed and text fields group on their `.keyword` sub-field.
+`$sigmie->analytics($indexName, $dateField)` starts the same builder without an index class. Call `properties()` on it so that filters are typed, text fields group on their `.keyword` sub-field, and [nested fields](#nested-fields) are read. Without the mapping, a widget on a nested field reports nothing.
 
-> **Note:** Widgets group and measure top-level fields. A field inside a nested field throws an `InvalidArgumentException`, because a top-level aggregation sees no nested value. Filters on nested fields work.
+Widgets also group and measure the fields of [nested fields](#nested-fields).
 
 ## Metrics
 
@@ -395,7 +395,7 @@ $orders->analytics('created_at')
 
 ## Filters
 
-`filters()` applies a [filter-parser](filter-parser.md) string to every widget. `filterQuery()` adds a query object with AND, like [`NewSearch::filterQuery()`](search.md).
+`filters()` applies a [filter-parser](filter-parser.md) string to every widget. `filterQuery()` adds a query object with AND, like [`NewSearch::filterQuery()`](search.md). A filter string also narrows the items of [nested fields](#nested-fields).
 
 ```php
 use Sigmie\Query\Queries\Term\Range;
@@ -423,6 +423,80 @@ $orders->analytics('created_at')
     ->kpiDelta('refunds', Metric::Count, filter: "status:'refunded'")
     ->get();
 ```
+
+## Nested fields
+
+Widgets group and measure the fields inside a [`nested` field](mappings.md#object-and-nested-types). Name a field by its dot path, such as `tickets.category`. Take customers that each hold their support tickets:
+
+```
+customer  plan        mrr  tickets: category / status / hours
+C1        enterprise  100  billing / open / 2
+                           billing / closed / 3
+                           bug / open / 1
+C2        starter      20  billing / closed / 5
+C3        enterprise   50  none
+```
+
+```php
+$customers->analytics('created_at')
+    ->breakdown('customers', 'tickets.category', Metric::Count)
+    ->breakdown('mrr', 'tickets.category', Metric::Sum, 'mrr')
+    ->breakdown('hours', 'tickets.category', Metric::Sum, 'tickets.hours')
+    ->kpi('all_hours', Metric::Sum, 'tickets.hours')
+    ->get();
+
+// customers  billing 2, bug 1
+// mrr        billing 120, bug 100
+// hours      billing 10, bug 1
+// all_hours  11
+```
+
+| Rule | Example |
+| ---- | ------- |
+| A metric on a nested field reads the values of every item. | `all_hours` adds the 4 tickets: `11`. |
+| `Metric::Count` without a field counts documents, also under a nested group. | 2 customers hold a billing ticket. |
+| `Metric::Count` on a nested field counts the values of the items. | `Metric::Count` of `tickets.category` is `4`. |
+| A field of the document reads each document once per group. | The billing `mrr` is C1 plus C2: `120`. |
+| A field of another nested field reads every item of the documents in the group. | Under billing, `subscriptions.amount` adds every subscription of C1 and C2. |
+| A bucket of a nested field counts items. | The billing row has a `count` of `3` tickets. |
+
+In `population` and `metric_populations`, `document_count` counts what the metric reads: documents for a field of the document, and items for a field of a nested field.
+
+### Filters on nested fields
+
+A filter string selects documents. A positive clause on a field of a nested field also narrows the items that a widget reads in that nested field. The `filter:` string of a widget narrows them the same way. Facets follow the same rules, see [Facets](facets.md#nested-fields).
+
+```php
+$customers->analytics('created_at')
+    ->filters("tickets.status:'open'")
+    ->kpi('open_hours', Metric::Sum, 'tickets.hours')
+    ->get();
+
+// open_hours 3: the open tickets of C1, not all 6 hours of C1
+```
+
+| Filter on a sum of `tickets.hours` | Narrows | Value |
+| ---------------------------------- | ------- | ----- |
+| None | Nothing | `11` |
+| `tickets.status:'open'` | Documents and tickets | `3` |
+| `NOT tickets.status:'open'` | Documents only. No item holds a negated value. | `5` |
+| `tickets.status:'open' OR plan:'starter'` | Documents only. The `OR` joins a ticket field and a field of the document. | `11` |
+| `filterQuery()`, or a query object as `filter:` | Documents only. A query object cannot be split. | `6` |
+
+### Limits
+
+The timeline is a date field of the document. A widget reads its fields in one chain of nested aggregations, one nested level deep. When no chain reads a field, the widget throws an `InvalidArgumentException` that names the field:
+
+| Call | Throws because |
+| ---- | -------------- |
+| A nested timeline, such as `analytics('tickets.opened_at')` | The timeline must be a date field of the document. |
+| A field such as `tickets.replies.minutes` | The field is in nested documents inside other nested documents. |
+| `multiBreakdown()` or `unionBreakdown()` over `plan` and `tickets.category` | One aggregation reads the fields of one document or of one item. |
+| `heatmap('cells', 'tickets.category', 'plan', Metric::Sum, 'tickets.hours')` | The column `plan` leaves the tickets. Back inside, the sum would read every ticket of the customer, not the tickets of the row. |
+| `groupedTrend()` with its group and its metric in one nested field | The timeline between them leaves the items. |
+| `retention()` with its cohort and its ID field in one nested field | The timeline between them leaves the items. |
+
+`table()` and `funnel()` return and count documents. Nested fields work in their filters, and in the sort of `table()`.
 
 ## Time window
 

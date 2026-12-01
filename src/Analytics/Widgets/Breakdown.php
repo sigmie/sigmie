@@ -43,32 +43,33 @@ class Breakdown extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
-            $terms = $aggs->terms('groups', $this->groupBy)
+            $groups = $this->scopes->enter($aggs, $this->dateField, $this->groupBy);
+            $path = $this->scopes->path($this->groupBy, $this->measured($this->metric, $this->field));
+
+            $terms = $groups->terms('groups', $this->groupBy)
                 ->size($this->limit)
-                ->aggregate(fn (Aggs $sub) => $this->addMetric($sub));
-            $this->metric->rank($terms, 'metric', $this->field, $this->direction);
+                ->aggregate(fn (Aggs $sub) => $this->metric->presence($this->addMetric($sub), $this->field, $this->direction));
+            $this->metric->rank($terms, $path.'metric', $this->direction, $path.'metric_present');
 
             $terms->exclude($this->excludedAliasValues($this->aliases, $this->groupType));
 
             foreach ($this->aliases as $key => $alias) {
-                $aggs->filter($key, new Terms($this->groupBy, $alias['values']))
-                    ->aggregate(fn (Aggs $sub) => $this->addMetric($sub));
+                $groups->filter($key, new Terms($this->groupBy, $alias['values']))
+                    ->aggregate(fn (Aggs $sub): Aggs => $this->addMetric($sub));
             }
         })->toRaw();
     }
 
     public function extract(array $aggregations): array
     {
-        $groups = new Collection($aggregations[$this->name]['groups']['buckets'] ?? []);
+        $groups = $this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->groupBy);
 
         $rows = [
-            ...$groups->map(fn (array $bucket): array => [
+            ...(new Collection($groups['groups']['buckets'] ?? []))->map(fn (array $bucket): array => [
                 'key' => self::termsKey($bucket),
-                'value' => $this->metric->extract($bucket['metric'] ?? []),
-                'count' => $bucket['doc_count'] ?? 0,
-                'population' => $this->metric->population($bucket, $this->metric->resultField($this->field, $this->countedField())),
+                ...$this->measure($bucket),
             ])->toArray(),
-            ...$this->aliasRows($aggregations),
+            ...$this->aliasRows($groups),
         ];
 
         usort($rows, fn (array $a, array $b): int => self::compareRankedRows($a, $b, $this->direction));
@@ -76,39 +77,54 @@ class Breakdown extends Widget
         return [
             'type' => 'breakdown',
             'metric' => $this->metric->value,
-            'field' => $this->metric->resultField($this->field, $this->countedField()),
+            'field' => $this->measured($this->metric, $this->field),
             'group_by' => $this->groupBy,
             'rows' => array_slice($rows, 0, $this->limit),
             ...($this->bucketAliases !== [] ? ['bucket_aliases' => object_map($this->bucketAliases)] : []),
         ];
     }
 
-    protected function addMetric(Aggs $aggs): void
+    /**
+     * Add the metric in the scope of the field it reads, and return the aggregations it is in.
+     */
+    protected function addMetric(Aggs $aggs): Aggs
     {
+        $aggs = $this->scopes->enter($aggs, $this->groupBy, $this->measured($this->metric, $this->field));
         $this->metric->apply($aggs, 'metric', $this->field, $this->countedField());
 
         if ($this->metric !== Metric::Count) {
             $aggs->valueCount('metric_population', $this->field);
         }
+
+        return $aggs;
+    }
+
+    /**
+     * @return array{value: int|float|null, count: int, population: array{document_count: int, value_count: int, field: string}}
+     */
+    protected function measure(array $bucket): array
+    {
+        $measured = $this->measured($this->metric, $this->field);
+        $metric = $this->scopes->read($bucket, $this->groupBy, $measured);
+
+        return [
+            'value' => $this->metric->extract($metric['metric'] ?? []),
+            'count' => $bucket['doc_count'] ?? 0,
+            'population' => $this->metric->population($metric, $measured),
+        ];
     }
 
     /**
      * @return list<array{key: string, value: int|float|null, count: int, source_keys: list<string|bool>}>
      */
-    protected function aliasRows(array $aggregations): array
+    protected function aliasRows(array $groups): array
     {
         return (new Collection($this->aliases))
-            ->map(function (array $alias, string $key) use ($aggregations): array {
-                $bucket = $aggregations[$this->name][$key] ?? [];
-
-                return [
-                    'key' => $alias['label'],
-                    'value' => $this->metric->extract($bucket['metric'] ?? []),
-                    'count' => $bucket['doc_count'] ?? 0,
-                    'population' => $this->metric->population($bucket, $this->metric->resultField($this->field, $this->countedField())),
-                    'source_keys' => $alias['values'],
-                ];
-            })
+            ->map(fn (array $alias, string $key): array => [
+                'key' => $alias['label'],
+                ...$this->measure($groups[$key] ?? []),
+                'source_keys' => $alias['values'],
+            ])
             ->filter(fn (array $row): bool => $row['count'] > 0)
             ->values();
     }

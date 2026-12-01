@@ -48,6 +48,8 @@ class GroupedMetrics extends Widget
     public function toRaw(): array
     {
         return $this->scoped($this->name, $this->from, $this->to, function (Aggs $aggs): void {
+            $aggs = $this->scopes->enter($aggs, $this->dateField, $this->groupBy);
+
             if (! $this->aliasesOnly) {
                 $terms = $aggs->terms('groups', $this->groupBy)
                     ->size(max($this->limit, 100));
@@ -57,7 +59,7 @@ class GroupedMetrics extends Widget
                     $terms->minDocCount($this->minCount);
                 }
 
-                $terms->aggregate(fn (Aggs $sub) => $this->addMetrics($sub, withLimit: true));
+                $terms->aggregate(fn (Aggs $sub) => $this->addMetrics($sub, ranked: true));
 
                 $excluded = $this->excludedAliasValues($this->aliases, $this->groupType);
 
@@ -78,11 +80,12 @@ class GroupedMetrics extends Widget
 
     public function extract(array $aggregations): array
     {
+        $groups = $this->scopes->read($aggregations[$this->name] ?? [], $this->dateField, $this->groupBy);
         $rows = [
-            ...(new Collection($aggregations[$this->name]['groups']['buckets'] ?? []))
+            ...(new Collection($groups['groups']['buckets'] ?? []))
                 ->map(fn (array $bucket): array => $this->row(self::bucketLabel($bucket['key_as_string'] ?? $bucket['key']), $bucket))
                 ->toArray(),
-            ...$this->aliasRows($aggregations),
+            ...$this->aliasRows($groups),
         ];
 
         usort($rows, fn (array $a, array $b): int => self::compareRankedRows($a, $b, $this->direction));
@@ -106,20 +109,27 @@ class GroupedMetrics extends Widget
         ];
     }
 
-    protected function addMetrics(Aggs $aggs, bool $withLimit = false): void
+    protected function addMetrics(Aggs $aggs, bool $ranked = false): void
     {
+        $ranking = $ranked ? $this->rankingMetric() : null;
+
+        if (is_array($ranking) && ! $this->usesBucketCount($ranking)) {
+            $ranking['metric']->presence($this->scopes->enter($aggs, $this->groupBy, $this->measuredBy($ranking)), $ranking['field'], $this->direction, $this->pipelineAggName('metric_present'));
+        }
+
         foreach ($this->metrics as $metric) {
             if ($this->usesBucketCount($metric)) {
                 continue;
             }
 
-            $metric['metric']->apply($aggs, $this->metricAggName($metric['key']), $metric['field'], $metric['counted'] ?? $this->dateField);
+            $scope = $this->scopes->enter($aggs, $this->groupBy, $this->measuredBy($metric));
+            $metric['metric']->apply($scope, $this->metricAggName($metric['key']), $metric['field'], $metric['counted'] ?? $this->dateField);
             if ($metric['metric'] !== Metric::Count) {
-                $aggs->valueCount($this->populationAggName($metric['key']), $metric['field']);
+                $scope->valueCount($this->populationAggName($metric['key']), $metric['field']);
             }
         }
 
-        if ($withLimit) {
+        if ($ranked) {
             // The terms are already ranked. Sorting again drops buckets with a null metric.
             $aggs->sort($this->pipelineAggName('limit'), [], $this->limit);
         }
@@ -142,10 +152,22 @@ class GroupedMetrics extends Widget
         return $metric['counted'] ?? $metric['field'];
     }
 
-    /** @param array{metric: Metric, field: string, counted?: string} $metric */
+    /**
+     * A count without a field reads the bucket count while the group buckets documents. A
+     * bucket of a nested group holds items.
+     *
+     * @param  array{metric: Metric, field: string, counted?: string}  $metric
+     */
     private function usesBucketCount(array $metric): bool
     {
-        return $metric['metric'] === Metric::Count && $metric['field'] === '' && ! isset($metric['counted']);
+        return $metric['metric'] === Metric::Count && $metric['field'] === '' && ! isset($metric['counted'])
+            && $this->scopes->share($this->groupBy, $this->dateField);
+    }
+
+    /** @param array{metric: Metric, field: string, counted?: string} $metric */
+    private function measuredBy(array $metric): string
+    {
+        return $metric['metric']->resultField($metric['field'], $metric['counted'] ?? $this->dateField);
     }
 
     /**
@@ -154,20 +176,23 @@ class GroupedMetrics extends Widget
     protected function row(string $key, array $bucket, array $sourceKeys = []): array
     {
         $documentCount = (int) ($bucket['doc_count'] ?? 0);
+        $metricBuckets = (new Collection($this->metrics))
+            ->mapWithKeys(fn (array $metric): array => [$metric['key'] => $this->scopes->read($bucket, $this->groupBy, $this->measuredBy($metric))])
+            ->toArray();
         $metrics = (new Collection($this->metrics))
             ->mapWithKeys(fn (array $metric): array => [
                 $metric['key'] => $this->usesBucketCount($metric)
                     ? $documentCount
-                    : $metric['metric']->extract($bucket[$this->metricAggName($metric['key'])] ?? []),
+                    : $metric['metric']->extract($metricBuckets[$metric['key']][$this->metricAggName($metric['key'])] ?? []),
             ])
             ->toArray();
         $populations = (new Collection($this->metrics))
             ->mapWithKeys(fn (array $metric): array => [
                 $metric['key'] => [
-                    'document_count' => $documentCount,
+                    'document_count' => (int) ($metricBuckets[$metric['key']]['doc_count'] ?? 0),
                     'value_count' => $metric['metric'] === Metric::Count
                         ? (int) $metrics[$metric['key']]
-                        : (int) ($bucket[$this->populationAggName($metric['key'])]['value'] ?? 0),
+                        : (int) ($metricBuckets[$metric['key']][$this->populationAggName($metric['key'])]['value'] ?? 0),
                     'field' => $this->reportedField($metric),
                 ],
             ])
@@ -186,14 +211,10 @@ class GroupedMetrics extends Widget
     }
 
     /** @return list<array<string, mixed>> */
-    protected function aliasRows(array $aggregations): array
+    protected function aliasRows(array $groups): array
     {
-        return (new Collection(array_intersect_key($this->aliases, $aggregations[$this->name] ?? [])))
-            ->map(function (array $alias, string $key) use ($aggregations): array {
-                $bucket = $aggregations[$this->name][$key];
-
-                return $this->row($alias['label'], $bucket, $alias['values']);
-            })
+        return (new Collection(array_intersect_key($this->aliases, $groups)))
+            ->map(fn (array $alias, string $key): array => $this->row($alias['label'], $groups[$key], $alias['values']))
             ->filter(fn (array $row): bool => $row['count'] >= ($this->minCount ?? 1))
             ->values();
     }
@@ -245,15 +266,7 @@ class GroupedMetrics extends Widget
 
     protected function rankGroups(TermsAggregation $terms): void
     {
-        $metric = null;
-
-        foreach ($this->metrics as $candidate) {
-            if ($candidate['key'] === $this->sortMetric) {
-                $metric = $candidate;
-
-                break;
-            }
-        }
+        $metric = $this->rankingMetric();
 
         if (! is_array($metric) || $this->usesBucketCount($metric)) {
             $terms->order('_count', $this->direction);
@@ -261,8 +274,20 @@ class GroupedMetrics extends Widget
             return;
         }
 
-        $name = $this->metricAggName($metric['key']);
+        $path = $this->scopes->path($this->groupBy, $this->measuredBy($metric));
 
-        $metric['metric']->rank($terms, $name, $metric['field'], $this->direction, $this->pipelineAggName('metric_present'));
+        $metric['metric']->rank($terms, $path.$this->metricAggName($metric['key']), $this->direction, $path.$this->pipelineAggName('metric_present'));
+    }
+
+    /** @return array{key: string, label: string, metric: Metric, field: string, counted?: string}|null */
+    private function rankingMetric(): ?array
+    {
+        foreach ($this->metrics as $metric) {
+            if ($metric['key'] === $this->sortMetric) {
+                return $metric;
+            }
+        }
+
+        return null;
     }
 }
