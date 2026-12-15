@@ -31,6 +31,7 @@ use Sigmie\Mappings\NewProperties;
 use Sigmie\Sigmie;
 use Sigmie\Testing\Assert;
 use Sigmie\Testing\TestCase;
+use Sigmie\Tests\Support\FakeLifecycleCluster;
 use stdClass;
 
 class IndexUpdateTest extends TestCase
@@ -120,15 +121,25 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_sync_update_rejects_a_superseded_destination(): void
     {
-        $connection = $this->offlineConnection(fn ($method, $path): array => match (sprintf('%s %s', $method, $path)) {
-            'PUT /source/_block/write' => ['shards_acknowledged' => true],
-            'POST /_reindex' => ['failures' => [], 'timed_out' => false],
-            'GET /_alias/movies' => ['source' => ['aliases' => ['movies' => []]]],
-            'GET /movies' => ['other' => ['aliases' => ['movies' => []], 'settings' => [], 'mappings' => []]],
-            default => ['acknowledged' => true],
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use ($cluster): ?array {
+            if ($method === 'POST' && $path === '/_aliases') {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $cluster->seedIndex('other', aliases: ['movies' => ['is_write_index' => true]]);
+                        unset($cluster->indices['source']['aliases']['movies']);
+
+                        return ['acknowledged' => true];
+                    }
+                }
+            }
+
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage("Alias 'movies' no longer points to");
@@ -137,30 +148,48 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_update_rejects_disabled_source_before_allocating_a_destination(): void
     {
-        $connection = $this->offlineConnection(function (string $method, string $path): array {
-            $this->assertSame('GET /source', sprintf('%s %s', $method, $path));
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], mappings: ['_source' => ['enabled' => false]]);
+        $allocated = false;
+        $cluster->intercept(function (string $method, string $path) use (&$allocated): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
+                $allocated = true;
+            }
 
-            return ['source' => ['aliases' => ['movies' => []], 'mappings' => ['_source' => ['enabled' => false]]]];
+            return null;
         });
-        $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Cannot copy every indexed field');
-        $index->update(fn (Update $update): Update => $update->replicas(0));
+        $index = new AliasedIndex('source', 'movies');
+        $index->setElasticsearchConnection($cluster);
+
+        try {
+            $index->update(fn (Update $update): Update => $update->replicas(0));
+            $this->fail('Expected disabled _source error.');
+        } catch (RuntimeException $runtimeException) {
+            $this->assertStringContainsString('Cannot copy every indexed field', $runtimeException->getMessage());
+            $this->assertFalse($allocated);
+        }
     }
 
     public function test_lifecycle_update_preserves_the_reindex_error_when_unblocking_also_fails(): void
     {
         $reindexError = new ElasticsearchException(['type' => 'search_phase_execution_exception'], 500);
-        $connection = $this->offlineConnection(fn (string $method, string $path): array => match (sprintf('%s %s', $method, $path)) {
-            'PUT /source/_block/write' => ['shards_acknowledged' => true],
-            'POST /_reindex' => throw $reindexError,
-            'PUT /source/_settings' => throw new ElasticsearchException(['type' => 'cluster_block_exception'], 403),
-            default => ['acknowledged' => true],
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use ($reindexError): ?array {
+            if ($method === 'POST' && $path === '/_reindex') {
+                throw $reindexError;
+            }
+
+            if ($method === 'PUT' && str_ends_with($path, '/_settings') && ($body['index']['blocks.write'] ?? null) === false) {
+                throw new ElasticsearchException(['type' => 'cluster_block_exception'], 403);
+            }
+
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         try {
             $index->update(fn (Update $update): Update => $update->replicas(0));
@@ -174,28 +203,35 @@ class IndexUpdateTest extends TestCase
     /** @dataProvider preexistingWriteBlockUpdateModes */
     public function test_lifecycle_update_does_not_release_a_preexisting_write_block(string $mode): void
     {
-        $blocked = true;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use ($mode, &$blocked): array|PsrResponse {
-            return match (sprintf('%s %s', $method, $path)) {
-                'GET /source' => ['source' => [
-                    'aliases' => ['movies' => []],
-                    'settings' => ['index' => ['blocks' => ['write' => 'true']]],
-                ]],
-                'PUT /source/_block/write' => ['shards_acknowledged' => true],
-                'PUT /source/_settings' => ['acknowledged' => ! ($blocked = $body['index']['blocks.write'])],
-                'HEAD /_alias/movies' => new PsrResponse(404),
-                'POST /_reindex' => $mode === 'async polling'
-                    ? ['task' => 'node:1']
-                    : throw new ElasticsearchException(['type' => 'mapper_parsing_exception'], 400),
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => [
-                    'timed_out' => false,
-                    'failures' => [['status' => 400, 'cause' => ['type' => 'mapper_parsing_exception']]],
-                ]],
-                default => ['acknowledged' => true],
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']]);
+        $cluster->intercept(function (string $method, string $path, array $body) use ($mode, $cluster): ?array {
+            if ($method === 'POST' && $path === '/_reindex') {
+                if ($mode !== 'async polling') {
+                    throw new ElasticsearchException(['type' => 'mapper_parsing_exception'], 400);
+                }
+
+                $dest = (string) ($body['dest']['index'] ?? '');
+                $cluster->tasks['node:1'] = [
+                    'completed' => true,
+                    'task' => [
+                        'action' => 'indices:data/write/reindex',
+                        'description' => sprintf('reindex from [source] to [%s]', $dest),
+                    ],
+                    'response' => [
+                        'timed_out' => false,
+                        'failures' => [['status' => 400, 'cause' => ['type' => 'mapper_parsing_exception']]],
+                    ],
+                ];
+
+                return ['task' => 'node:1'];
+            }
+
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $configure = fn (Update $update): Update => $update;
 
@@ -203,12 +239,12 @@ class IndexUpdateTest extends TestCase
             match ($mode) {
                 'sync' => $index->update($configure),
                 'async submission' => $index->asyncUpdate($configure),
-                'async polling' => IndexUpdateTask::unpack($connection, $index->asyncUpdate($configure)->pack())->finish(),
+                'async polling' => IndexUpdateTask::unpack($cluster, $index->asyncUpdate($configure)->pack())->finish(),
             };
             $this->fail('Expected the reindex error.');
         } catch (ElasticsearchException $elasticsearchException) {
             $this->assertSame(400, $elasticsearchException->getCode());
-            $this->assertTrue($blocked);
+            $this->assertSame('true', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
         }
     }
 
@@ -233,51 +269,42 @@ class IndexUpdateTest extends TestCase
     /** @dataProvider finalPipelineUpdateModes */
     public function test_lifecycle_update_defers_the_final_ingest_pipeline_until_cutover(bool $async, ?string $setting): void
     {
-        $pipeline = null;
         $pipelineAtCopy = null;
         $pipelineAtCutover = null;
-        $live = 'source';
         $destination = null;
-        $connection = $this->offlineConnection(function ($method, $path, $body) use ($async, &$pipeline, &$pipelineAtCopy, &$pipelineAtCutover, &$live, &$destination): array {
-            if ($method === 'PUT' && isset($body['mappings'])) {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        if ($setting === null) {
+            $cluster->templateFinalPipeline = 'append-label';
+        }
+
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$pipelineAtCopy, &$pipelineAtCutover, &$destination, $cluster): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
                 $destination = ltrim($path, '/');
-                $pipeline = $body['settings']['final_pipeline'] ?? $body['settings']['index.final_pipeline'] ?? 'append-label';
             }
 
-            $result = ['failures' => [], 'timed_out' => false];
-            if ($path === '/_reindex') {
-                $pipelineAtCopy = $pipeline;
-
-                return $async ? ['task' => 'node:1'] : $result;
+            if ($method === 'POST' && $path === '/_reindex' && $destination !== null) {
+                $pipelineAtCopy = $cluster->indices[$destination]['settings']['index']['final_pipeline'] ?? null;
             }
 
-            if ($path === '/'.$destination.'/_settings') {
-                if ($method === 'GET') {
-                    return [$destination => ['settings' => ['index' => ['final_pipeline' => $pipeline]]]];
+            if ($method === 'POST' && $path === '/_aliases' && $destination !== null) {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $pipelineAtCutover = $cluster->indices[$destination]['settings']['index']['final_pipeline'] ?? null;
+                    }
                 }
-
-                $pipeline = $body['final_pipeline'] ?? $pipeline;
             }
 
-            if ($path === '/_aliases') {
-                $pipelineAtCutover = $pipeline;
-                $live = $destination;
-            }
-
-            return match (sprintf('%s %s', $method, $path)) {
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => $result],
-                'PUT /source/_block/write' => ['shards_acknowledged' => true],
-                'GET /movies', 'GET /_alias/movies' => [$live => ['aliases' => ['movies' => []], 'settings' => [], 'mappings' => []]],
-                default => ['acknowledged' => true],
-            };
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $configure = fn (Update $update): Update => $setting === null ? $update : $update->config($setting, 'append-label');
 
         $updated = $async
-            ? IndexUpdateTask::unpack($connection, $index->asyncUpdate($configure)->pack())->finish()
+            ? IndexUpdateTask::unpack($cluster, $index->asyncUpdate($configure)->pack())->finish()
             : $index->update($configure);
 
         $this->assertSame('_none', $pipelineAtCopy);
@@ -332,27 +359,29 @@ class IndexUpdateTest extends TestCase
     {
         $destination = null;
         $deletions = 0;
-        $connection = $this->offlineConnection(function ($method, $path, $body) use (&$destination, &$deletions): array|PsrResponse {
-            if ($method === 'PUT' && isset($body['mappings'])) {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path) use (&$destination, &$deletions, $cluster): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
                 $destination = ltrim($path, '/');
             }
 
-            if ($method === 'HEAD' && str_starts_with($path, '/source/_alias/')) {
-                return new PsrResponse(404);
+            if ($method === 'DELETE' && $path === '/source') {
+                if (++$deletions === 1) {
+                    // The first deletion took effect despite the missing acknowledgement,
+                    // and a replacement index with the same name now exists.
+                    unset($cluster->indices['source']);
+                    $cluster->seedIndex('source', aliases: ['other' => []]);
+
+                    return ['acknowledged' => false];
+                }
             }
 
-            return match (sprintf('%s %s', $method, $path)) {
-                'GET /_alias/movies' => ['source' => ['aliases' => ['movies' => []]]],
-                'GET /movies' => [$destination => ['aliases' => ['movies' => []], 'mappings' => [], 'settings' => []]],
-                'PUT /source/_block/write' => ['shards_acknowledged' => true],
-                'POST /_reindex' => ['failures' => [], 'timed_out' => false],
-                // The first deletion took effect despite the missing acknowledgement.
-                'DELETE /source' => ['acknowledged' => ++$deletions > 1],
-                default => ['acknowledged' => true],
-            };
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $configure = fn (Update $update): Update => $update;
 
@@ -365,6 +394,7 @@ class IndexUpdateTest extends TestCase
 
         $this->assertSame($destination, $index->update($configure)->name);
         $this->assertSame(1, $deletions);
+        $this->assertArrayHasKey('source', $cluster->indices);
     }
 
     public function test_lifecycle_rebuild_compares_numeric_index_names_as_strings(): void
@@ -549,25 +579,31 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_filtered_alias_keeps_an_unsigned_long_term(): void
     {
-        $destination = 'source';
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$destination): array|PsrResponse {
-            if ($method === 'POST' && $path === '/_aliases') {
-                $add = array_column($body['actions'], 'add')[0];
-                $this->assertSame('18446744073709551615', $add['filter']['term']['id']);
-                $destination = $add['index'];
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $checked = false;
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$checked): PsrResponse|array|null {
+            if ($method === 'GET' && $path === '/_alias/movies') {
+                return new PsrResponse(200, ['Content-Type' => 'application/json'], '{"source":{"aliases":{"movies":{"filter":{"term":{"id":18446744073709551615}}}}}}');
             }
 
-            return match (sprintf('%s %s', $method, $path)) {
-                'GET /_alias/movies' => new PsrResponse(200, [], '{"source":{"aliases":{"movies":{"filter":{"term":{"id":18446744073709551615}}}}}}'),
-                'PUT /source/_block/write' => ['shards_acknowledged' => true],
-                'POST /_reindex' => ['failures' => [], 'timed_out' => false],
-                'GET /movies' => [$destination => ['aliases' => ['movies' => []], 'mappings' => [], 'settings' => []]],
-                default => ['acknowledged' => true],
-            };
+            if ($method === 'POST' && $path === '/_aliases') {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $this->assertSame('18446744073709551615', $action['add']['filter']['term']['id']);
+                        $checked = true;
+                    }
+                }
+            }
+
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
         $index->update(fn (Update $update): Update => $update);
+
+        $this->assertTrue($checked);
     }
 
     /** @dataProvider sharedSourceOperations */
@@ -761,24 +797,23 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_update_does_not_copy_after_a_failed_source_refresh(): void
     {
-        $writesBlocked = false;
         $copied = false;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$writesBlocked, &$copied): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'PUT /source/_block/write' => ['shards_acknowledged' => $writesBlocked = true],
-                'PUT /source/_settings' => ['acknowledged' => ! ($writesBlocked = $body['index']['blocks.write'])],
-                'POST /source/_refresh' => ['_shards' => ['total' => 2, 'successful' => 1, 'failed' => 1]],
-                'POST /_reindex' => ['copied' => $copied = true, 'failures' => [], 'timed_out' => false],
-                'GET /movies' => ['destination' => [
-                    'settings' => ['index' => []],
-                    'mappings' => [],
-                    'aliases' => ['movies' => []],
-                ]],
-                default => ['acknowledged' => true],
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path) use (&$copied): ?array {
+            if ($method === 'POST' && $path === '/source/_refresh') {
+                return ['_shards' => ['total' => 2, 'successful' => 1, 'failed' => 1]];
+            }
+
+            if ($method === 'POST' && $path === '/_reindex') {
+                $copied = true;
+            }
+
+            return null;
         });
+
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         try {
             $index->update(fn (Update $builder): Update => $builder);
@@ -786,7 +821,7 @@ class IndexUpdateTest extends TestCase
         } catch (ElasticsearchException $elasticsearchException) {
             $this->assertSame(1, $elasticsearchException->json('_shards.failed'));
             $this->assertFalse($copied);
-            $this->assertFalse($writesBlocked);
+            $this->assertSame('false', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
         }
     }
 
@@ -930,33 +965,38 @@ class IndexUpdateTest extends TestCase
 
     private function checkUpdateSwap(bool $assertSwap, string $newAlias = 'movies'): void
     {
-        $writesBlocked = false;
         $sourceVisible = false;
         $copied = false;
         $actions = [];
         $dest = null;
-        $connection = $this->offlineConnection(function ($method, $path, $body) use (&$writesBlocked, &$sourceVisible, &$copied, &$actions, &$dest, $newAlias): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'PUT /source/_settings' => ['blocked' => $writesBlocked = $body['index']['blocks.write']],
-                'PUT /source/_block/write' => ['shards_acknowledged' => $writesBlocked = true],
-                'POST /source/_refresh' => ['visible' => $sourceVisible = $writesBlocked],
-                'POST /_reindex' => ['copied' => $copied = $sourceVisible, 'failures' => [], 'timed_out' => false],
-                'POST /_aliases' => ['actions' => $actions = $body['actions'], 'acknowledged' => true],
-                'GET /_alias/movies' => ['source' => []],
-                'GET /_alias/videos' => [],
-                'GET /'.$newAlias => [$dest => [
-                    'aliases' => [$newAlias => []],
-                    'mappings' => ['properties' => []],
-                    'settings' => ['index' => ['number_of_shards' => 1, 'number_of_replicas' => 0]],
-                ]],
-                default => $method === 'PUT' && isset($body['mappings'])
-                    ? ['acknowledged' => true, 'index' => $dest = ltrim($path, '/')]
-                    : ['acknowledged' => true],
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$sourceVisible, &$copied, &$actions, &$dest, $newAlias, $cluster): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
+                $dest = ltrim($path, '/');
+            }
+
+            if ($method === 'POST' && $path === '/source/_refresh') {
+                $sourceVisible = ($cluster->indices['source']['settings']['index']['blocks']['write'] ?? null) === 'true';
+            }
+
+            if ($method === 'POST' && $path === '/_reindex') {
+                $copied = $sourceVisible;
+            }
+
+            if ($method === 'POST' && $path === '/_aliases') {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === $newAlias) {
+                        $actions = $body['actions'];
+                    }
+                }
+            }
+
+            return null;
         });
 
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
         $index->update(fn (Update $update): Update => $update->alias($newAlias));
 
         if (! $assertSwap) {
@@ -974,18 +1014,18 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_sync_reindex_failure_restores_source_writes(): void
     {
-        $blocked = false;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$blocked): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'PUT /source/_settings' => ['blocked' => $blocked = $body['index']['blocks.write']],
-                'PUT /source/_block/write' => ['shards_acknowledged' => $blocked = true],
-                'POST /_reindex' => throw new RuntimeException('Reindex failed'),
-                default => ['acknowledged' => true],
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path): ?array {
+            if ($method === 'POST' && $path === '/_reindex') {
+                throw new RuntimeException('Reindex failed');
+            }
+
+            return null;
         });
 
         $index = new AliasedIndex('source', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         try {
             $index->update(fn (Update $update): Update => $update);
@@ -994,7 +1034,7 @@ class IndexUpdateTest extends TestCase
             $this->assertSame('Reindex failed', $runtimeException->getMessage());
         }
 
-        $this->assertFalse($blocked);
+        $this->assertSame('false', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
     }
 
     public function test_lifecycle_async_start_failure_restores_writes_after_refreshing(): void
@@ -1047,20 +1087,26 @@ class IndexUpdateTest extends TestCase
     {
         $live = 'source';
         $polls = 0;
-        $connection = $this->offlineConnection(function ($method, $path) use (&$live, &$polls): array {
+        $retired = '.sigmie-retired-'.hash('sha256', 'dest');
+        $connection = $this->offlineConnection(function ($method, $path) use (&$live, &$polls, $retired): array {
             return match (sprintf('%s %s', $method, $path)) {
                 'GET /_tasks/node:1' => ++$polls === 1
-                    ? ['completed' => true, 'response' => ['failures' => [], 'timed_out' => false]]
+                    ? [
+                        'completed' => true,
+                        'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+                        'response' => ['failures' => [], 'timed_out' => false],
+                    ]
                     : throw new ElasticsearchException(['type' => 'resource_not_found_exception'], 404),
                 'HEAD /_alias/movies', 'PUT /dest/_settings', 'DELETE /source' => ['acknowledged' => true],
                 'POST /_aliases' => ['acknowledged' => ($live = 'dest') === 'dest'],
+                'GET /source' => ['source' => ['aliases' => [$retired => ['is_hidden' => true]], 'settings' => ['index' => []], 'mappings' => []]],
                 'GET /_alias/movies', 'GET /movies' => [$live => [
                     'aliases' => ['movies' => []], 'settings' => ['index' => []], 'mappings' => [],
                 ]],
                 default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
             };
         });
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1', ownsUpdateLock: true);
 
         $task->waitAndFinish(maxTries: 0);
 
@@ -1072,18 +1118,16 @@ class IndexUpdateTest extends TestCase
     {
         $checkedAlias = false;
         $connection = $this->offlineConnection(function ($method, $path) use (&$checkedAlias): array|PsrResponse {
-            if ($method === 'HEAD' && str_starts_with($path, '/source/_alias/')) {
-                return new PsrResponse(404);
-            }
-
             return match (sprintf('%s %s', $method, $path)) {
                 'GET /_tasks/node:1' => throw new ElasticsearchException(['type' => 'resource_not_found_exception'], 404),
                 'HEAD /_alias/movies' => [],
                 'GET /_alias/movies' => ['dest' => ['aliases' => ['movies' => []], 'checked' => $checkedAlias = true]],
+                'GET /source' => [],
+                'GET /movies' => ['dest' => ['aliases' => ['movies' => []], 'settings' => ['index' => []], 'mappings' => []]],
                 default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
             };
         });
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1', ownsUpdateLock: true);
 
         $task->waitAndFinish(maxTries: 0);
 
@@ -1099,10 +1143,6 @@ class IndexUpdateTest extends TestCase
         $swaps = 0;
         $deletes = 0;
         $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$live, &$sourceExists, &$retiredAlias, &$swaps, &$deletes): array|PsrResponse {
-            if ($method === 'HEAD' && str_starts_with($path, '/source/_alias/')) {
-                return new PsrResponse($sourceExists && $path === '/source/_alias/'.$retiredAlias ? 200 : 404);
-            }
-
             if ($method === 'POST' && $path === '/_aliases') {
                 $swaps++;
                 foreach (array_column($body['actions'], 'add') as $action) {
@@ -1126,12 +1166,28 @@ class IndexUpdateTest extends TestCase
                 return ['acknowledged' => true];
             }
 
+            if ($method === 'GET' && $path === '/source') {
+                if (! $sourceExists) {
+                    return [];
+                }
+
+                $aliases = $live === 'source'
+                    ? ['movies' => []]
+                    : ($retiredAlias !== null ? [$retiredAlias => ['is_hidden' => true]] : []);
+
+                return ['source' => ['aliases' => $aliases, 'settings' => ['index' => []], 'mappings' => []]];
+            }
+
             return match (sprintf('%s %s', $method, $path)) {
                 'HEAD /_alias/movies', 'POST /dest/_refresh' => [],
                 'PUT /dest/_settings' => ['acknowledged' => true],
                 'GET /dest/_count' => ['count' => 1],
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => ['failures' => [], 'timed_out' => false]],
-                'GET /source', 'GET /_alias/movies', 'GET /movies' => [$live => [
+                'GET /_tasks/node:1' => [
+                    'completed' => true,
+                    'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+                    'response' => ['failures' => [], 'timed_out' => false],
+                ],
+                'GET /_alias/movies', 'GET /movies' => [$live => [
                     'aliases' => ['movies' => []], 'settings' => ['index' => []], 'mappings' => [],
                 ]],
                 default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
@@ -1139,7 +1195,7 @@ class IndexUpdateTest extends TestCase
         });
         $handle = $rebuild
             ? fn (): IndexRebuild => new IndexRebuild($connection, 'movies', 'dest', 1, startedOn: ['source'], refresh: '1s')
-            : fn (): IndexUpdateTask => new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+            : fn (): IndexUpdateTask => new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1', ownsUpdateLock: true);
 
         try {
             $handle()->finish();
@@ -1167,31 +1223,29 @@ class IndexUpdateTest extends TestCase
     {
         $readyAt = null;
         $finished = false;
-        $connection = $this->offlineConnection(function ($method, $path) use (&$readyAt, &$finished): array|PsrResponse {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('dest', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path) use (&$readyAt, &$finished): ?array {
             if ($path === '/_tasks/node:1') {
                 $readyAt ??= hrtime(true) + 500_000_000;
 
                 return hrtime(true) < $readyAt
                     ? ['completed' => false]
-                    : ['completed' => true, 'response' => ['timed_out' => false, 'failures' => []]];
+                    : [
+                        'completed' => true,
+                        'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+                        'response' => ['timed_out' => false, 'failures' => []],
+                    ];
             }
 
-            if ($method === 'HEAD' && str_starts_with($path, '/source/_alias/')) {
-                return new PsrResponse(404);
+            if ($path === '/movies') {
+                $finished = true;
             }
 
-            $finished = $path === '/movies';
-
-            return match (sprintf('%s %s', $method, $path)) {
-                'HEAD /_alias/movies' => [],
-                'GET /_alias/movies', 'GET /movies' => [
-                    'dest' => ['aliases' => ['movies' => []], 'mappings' => [], 'settings' => ['index' => []]],
-                ],
-                default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
-            };
+            return null;
         });
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
         $task->waitAndFinish(maxTries: 1);
 
         $this->assertTrue($finished);
@@ -1199,22 +1253,20 @@ class IndexUpdateTest extends TestCase
 
     public function test_task_polling_surfaces_async_reindex_failures_and_restores_writes(): void
     {
-        $blocked = true;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$blocked): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => [
-                    'timed_out' => false, 'version_conflicts' => 0,
-                    'failures' => [['status' => 400, 'cause' => [
-                        'type' => 'strict_dynamic_mapping_exception', 'reason' => 'unexpected field',
-                    ]]],
-                ]],
-                'HEAD /source' => [],
-                'PUT /source/_settings' => ['acknowledged' => ! ($blocked = $body['index']['blocks.write'])],
-                default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
-            };
-        });
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']]);
+        $cluster->tasks['node:1'] = [
+            'completed' => true,
+            'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+            'response' => [
+                'timed_out' => false, 'version_conflicts' => 0,
+                'failures' => [['status' => 400, 'cause' => [
+                    'type' => 'strict_dynamic_mapping_exception', 'reason' => 'unexpected field',
+                ]]],
+            ],
+        ];
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
 
         try {
             $task->isCompleted();
@@ -1222,29 +1274,40 @@ class IndexUpdateTest extends TestCase
         } catch (ElasticsearchException $elasticsearchException) {
             $this->assertSame(400, $elasticsearchException->getCode());
             $this->assertStringContainsString('unexpected field', $elasticsearchException->getMessage());
-            $this->assertFalse($blocked);
+            $this->assertSame('false', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
         }
     }
 
     /** @dataProvider failedReindexResults */
     public function test_lifecycle_failed_async_result_keeps_source_live_and_writable(array $result): void
     {
-        $blocked = true;
-        $deleted = [];
         $promoted = false;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use ($result, &$blocked, &$deleted, &$promoted): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'POST /_reindex' => ['task' => 'node:1'],
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => $result],
-                'PUT /source/_settings' => ['blocked' => $blocked = $body['index']['blocks.write']],
-                'POST /_aliases' => ['acknowledged' => $promoted = true],
-                'DELETE /source' => ['acknowledged' => (bool) ($deleted[] = $path)],
-                'GET /movies' => throw new RuntimeException('Unexpected promotion'),
-                default => ['acknowledged' => true],
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']]);
+        $cluster->seedIndex('dest');
+        $cluster->intercept(function (string $method, string $path, array $body) use ($result, &$promoted, $cluster): ?array {
+            if ($method === 'POST' && $path === '/_reindex') {
+                $cluster->tasks['node:1'] = [
+                    'completed' => true,
+                    'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+                    'response' => $result,
+                ];
+
+                return ['task' => 'node:1'];
+            }
+
+            if ($method === 'POST' && $path === '/_aliases') {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $promoted = true;
+                    }
+                }
+            }
+
+            return null;
         });
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1);
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1);
 
         try {
             $task->finish();
@@ -1252,8 +1315,8 @@ class IndexUpdateTest extends TestCase
         } catch (ElasticsearchException $elasticsearchException) {
             $this->assertSame($result, $elasticsearchException->json('response'));
             $this->assertFalse($promoted);
-            $this->assertSame([], $deleted);
-            $this->assertFalse($blocked);
+            $this->assertSame([], $cluster->deleted);
+            $this->assertSame('false', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
         }
     }
 
@@ -1267,31 +1330,24 @@ class IndexUpdateTest extends TestCase
 
     public function test_lifecycle_missing_task_status_keeps_source_blocked_for_retry(): void
     {
-        $blocked = true;
         $attempts = 0;
-        $live = 'source';
-        $sourceExists = true;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$blocked, &$attempts, &$live, &$sourceExists): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'HEAD /_alias/movies', 'HEAD /source' => [],
-                'GET /_alias/movies' => [$live => ['aliases' => ['movies' => new stdClass]]],
-                'GET /_tasks/node:1' => ++$attempts === 1
-                    ? throw new ElasticsearchException(['type' => 'resource_not_found_exception'], 404)
-                    : ['completed' => true, 'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false]],
-                'PUT /source/_settings' => ['acknowledged' => ! ($blocked = $body['index']['blocks.write'])],
-                'PUT /dest/_settings' => ['acknowledged' => true],
-                'POST /_aliases' => ['acknowledged' => ($live = $body['actions'][1]['add']['index']) === 'dest'],
-                'DELETE /source' => ['acknowledged' => ! ($sourceExists = false)],
-                'GET /movies' => [$live => [
-                    'aliases' => ['movies' => new stdClass],
-                    'mappings' => ['properties' => new stdClass],
-                    'settings' => ['index' => []],
-                ]],
-                default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']], count: 1);
+        $cluster->seedIndex('dest', count: 1);
+        $cluster->tasks['node:1'] = [
+            'completed' => true,
+            'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+            'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false],
+        ];
+        $cluster->intercept(function (string $method, string $path) use (&$attempts): ?array {
+            if ($method === 'GET' && $path === '/_tasks/node:1' && ++$attempts === 1) {
+                throw new ElasticsearchException(['type' => 'resource_not_found_exception'], 404);
+            }
+
+            return null;
         });
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
 
         try {
             $task->finish();
@@ -1300,13 +1356,13 @@ class IndexUpdateTest extends TestCase
             $this->assertSame(404, $elasticsearchException->getCode());
         }
 
-        $this->assertTrue($blocked);
-        $this->assertTrue($sourceExists);
-        $this->assertSame('source', $live);
+        $this->assertSame('true', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
+        $this->assertArrayHasKey('source', $cluster->indices);
+        $this->assertArrayHasKey('movies', $cluster->indices['source']['aliases']);
 
-        $resumed = IndexUpdateTask::unpack($connection, $task->pack());
+        $resumed = IndexUpdateTask::unpack($cluster, $task->pack());
         $this->assertSame('dest', $resumed->finish()->name);
-        $this->assertFalse($sourceExists);
+        $this->assertArrayNotHasKey('source', $cluster->indices);
     }
 
     public function test_lifecycle_abort_cannot_delete_a_concurrently_promoted_rebuild(): void
@@ -1402,6 +1458,10 @@ class IndexUpdateTest extends TestCase
                 return new PsrResponse(isset($indices[$index]['aliases'][$alias]) ? 200 : 404);
             }
 
+            if ($method === 'GET' && isset($indices[$name])) {
+                return [$name => $indices[$name]];
+            }
+
             return match (true) {
                 in_array($path, ['/_alias/movies', '/movies'], true) => array_filter($indices, fn (array $index): bool => isset($index['aliases']['movies'])),
                 $path === '/movies_*' => $indices,
@@ -1439,51 +1499,57 @@ class IndexUpdateTest extends TestCase
     public function test_lifecycle_wait_does_not_spend_all_attempts_before_the_task_can_finish(): void
     {
         $started = null;
-        $live = 'source';
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$started, &$live): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'HEAD /_alias/movies' => [],
-                'GET /_alias/movies' => [$live => ['aliases' => ['movies' => new stdClass]]],
-                'GET /movies' => [$live => ['aliases' => ['movies' => new stdClass], 'settings' => ['index' => []], 'mappings' => []]],
-                'GET /_tasks/node:1' => hrtime(true) - ($started ??= hrtime(true)) < 500_000_000
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']], count: 1);
+        $cluster->seedIndex('dest', count: 1);
+        $cluster->intercept(function (string $method, string $path) use (&$started): ?array {
+            if ($method === 'GET' && $path === '/_tasks/node:1') {
+                return hrtime(true) - ($started ??= hrtime(true)) < 500_000_000
                     ? ['completed' => false]
-                    : ['completed' => true, 'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false]],
-                'POST /_aliases' => ['acknowledged' => ($live = $body['actions'][1]['add']['index']) === 'dest'],
-                default => ['acknowledged' => true],
-            };
+                    : [
+                        'completed' => true,
+                        'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+                        'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false],
+                    ];
+            }
+
+            return null;
         });
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
         $task->waitAndFinish(maxTries: 1);
 
-        $this->assertSame('dest', $live);
+        $this->assertArrayHasKey('movies', $cluster->indices['dest']['aliases']);
     }
 
     public function test_lifecycle_does_not_promote_before_destination_settings_are_acknowledged(): void
     {
-        $live = 'source';
         $attempts = 0;
-        $connection = $this->offlineConnection(function ($method, $path, array $body) use (&$live, &$attempts): array {
-            return match (sprintf('%s %s', $method, $path)) {
-                'HEAD /_alias/movies' => [],
-                'GET /_alias/movies' => [$live => ['aliases' => ['movies' => new stdClass]]],
-                'GET /movies' => [$live => ['aliases' => ['movies' => new stdClass], 'settings' => ['index' => []], 'mappings' => []]],
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false]],
-                'PUT /dest/_settings' => ['acknowledged' => ++$attempts > 1],
-                'POST /_aliases' => ['acknowledged' => ($live = $body['actions'][1]['add']['index']) === 'dest'],
-                'DELETE /source' => ['acknowledged' => true],
-                default => throw new RuntimeException(sprintf('Unexpected request %s %s', $method, $path)),
-            };
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']], count: 1);
+        $cluster->seedIndex('dest', count: 1);
+        $cluster->tasks['node:1'] = [
+            'completed' => true,
+            'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+            'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false],
+        ];
+        $cluster->intercept(function (string $method, string $path) use (&$attempts): ?array {
+            if ($method === 'PUT' && $path === '/dest/_settings' && ++$attempts === 1) {
+                return ['acknowledged' => false];
+            }
+
+            return null;
         });
 
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', 'dest', 'movies', 'movies', 1, task: 'node:1');
         try {
             $task->finish();
+            $this->fail('Expected unacknowledged settings error.');
         } catch (ElasticsearchException $elasticsearchException) {
             $this->assertFalse($elasticsearchException->json('acknowledged'));
         }
 
-        $this->assertSame('source', $live);
+        $this->assertArrayHasKey('movies', $cluster->indices['source']['aliases']);
         $this->assertSame('dest', $task->finish()->name);
     }
 
@@ -1495,57 +1561,60 @@ class IndexUpdateTest extends TestCase
     /** @dataProvider cleanupModes */
     public function test_lifecycle_retries_retired_index_cleanup_after_cutover(string $mode, bool $recreated = false): void
     {
-        $live = 'source';
         $dest = 'dest';
         $deletions = 0;
         $promotions = 0;
         $cleanupAcknowledged = false;
-        $retiredAlias = null;
 
-        $connection = $this->offlineConnection(function ($method, $path, $body) use (&$live, &$dest, &$deletions, &$promotions, &$cleanupAcknowledged, &$retiredAlias, $recreated): array|PsrResponse {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], settings: $mode === 'async' ? ['blocks' => ['write' => 'true']] : [], count: 1);
+        if ($mode !== 'sync') {
+            $cluster->seedIndex($dest, aliases: $mode === 'rebuild' ? [IndexRebuild::pendingAlias($dest) => ['is_hidden' => true]] : [], count: 1);
+        }
+
+        $cluster->tasks['node:1'] = [
+            'completed' => true,
+            'task' => ['action' => 'indices:data/write/reindex', 'description' => 'reindex from [source] to [dest]'],
+            'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false],
+        ];
+
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$dest, &$deletions, &$promotions, &$cleanupAcknowledged, $recreated, $cluster): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
+                $dest = ltrim($path, '/');
+            }
+
             if ($method === 'POST' && $path === '/_aliases') {
-                foreach (array_column($body['actions'], 'add') as $action) {
-                    if ($action['index'] === 'source') {
-                        $retiredAlias = $action['alias'];
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $promotions++;
                     }
                 }
             }
 
-            if ($method === 'HEAD' && str_starts_with($path, '/source/_alias/')) {
-                $marked = $path === '/source/_alias/'.$retiredAlias && ! ($recreated && $deletions > 0);
+            if ($method === 'DELETE' && $path === '/source') {
+                if (++$deletions === 1) {
+                    if ($recreated) {
+                        unset($cluster->indices['source']);
+                        $cluster->seedIndex('source', aliases: ['other' => []]);
+                    }
 
-                return new PsrResponse($marked ? 200 : 404);
+                    return ['acknowledged' => false];
+                }
+
+                $cleanupAcknowledged = true;
             }
 
-            if ($method === 'PUT' && isset($body['mappings'])) {
-                $dest = ltrim($path, '/');
-
-                return ['acknowledged' => true];
-            }
-
-            return match (sprintf('%s %s', $method, $path)) {
-                'HEAD /_alias/movies' => [],
-                'GET /_alias/movies' => [$live => ['aliases' => ['movies' => new stdClass]]],
-                'GET /movies' => [$live => ['aliases' => ['movies' => new stdClass], 'settings' => ['index' => []], 'mappings' => []]],
-                'PUT /source/_block/write' => ['shards_acknowledged' => true],
-                'POST /_reindex' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false],
-                'GET /_tasks/node:1' => ['completed' => true, 'response' => ['total' => 1, 'created' => 1, 'failures' => [], 'timed_out' => false]],
-                'POST /source/_refresh' => ['_shards' => ['failed' => 0]],
-                'POST /_aliases' => ['acknowledged' => ++$promotions === 1 && ($live = $dest) !== 'source'],
-                'GET /dest/_count' => ['count' => 1],
-                'DELETE /source' => ['acknowledged' => $cleanupAcknowledged = ++$deletions >= 2],
-                default => ['acknowledged' => true],
-            };
+            return null;
         });
 
         $old = new AliasedIndex('source', 'movies');
-        $old->setElasticsearchConnection($connection);
+        $old->setElasticsearchConnection($cluster);
 
-        $task = new IndexUpdateTask($connection, 'source', $dest, 'movies', 'movies', 1, task: 'node:1');
+        $task = new IndexUpdateTask($cluster, 'source', $dest, 'movies', 'movies', 1, task: 'node:1');
         $finish = match ($mode) {
             'sync' => fn (): AliasedIndex => $old->update(fn (Update $update): Update => $update),
-            'async' => fn (): AliasedIndex => IndexUpdateTask::unpack($connection, $task->pack())->finish(),
-            'rebuild' => fn (): AliasedIndex => (new IndexRebuild($connection, 'movies', $dest, 1, startedOn: ['source']))->finish(),
+            'async' => fn (): AliasedIndex => IndexUpdateTask::unpack($cluster, $task->pack())->finish(),
+            'rebuild' => fn (): AliasedIndex => (new IndexRebuild($cluster, 'movies', $dest, 1, startedOn: ['source']))->finish(),
         };
 
         $error = null;
@@ -1556,7 +1625,7 @@ class IndexUpdateTest extends TestCase
         }
 
         $this->assertInstanceOf(RuntimeException::class, $error);
-        $this->assertSame($dest, $live);
+        $this->assertArrayHasKey('movies', $cluster->indices[$dest]['aliases']);
         $this->assertSame($dest, $finish()->name);
         $this->assertSame(! $recreated, $cleanupAcknowledged);
         $this->assertSame(1, $promotions);
@@ -2291,91 +2360,24 @@ class IndexUpdateTest extends TestCase
         $alias = 'alias_'.uniqid();
         $sourceName = 'src_'.uniqid();
 
-        $connection = new class($sourceName) implements ElasticsearchConnection
-        {
-            public array $settingsCalls = [];
-
-            private ?string $destination = null;
-
-            public function __construct(private string $source) {}
-
-            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
-            {
-                $path = rawurldecode($request->getUri()->getPath());
-                $method = $request->getMethod();
-                $body = json_decode((string) $request->getBody(), true) ?? [];
-
-                if (str_ends_with($path, '/_block/write')) {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"shards_acknowledged":true}'));
-                }
-
-                if ($method === 'PUT' && str_ends_with($path, '/_settings')) {
-                    $this->settingsCalls[] = $body;
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if ($method === 'PUT') {
-                    $this->destination = ltrim($path, '/');
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if ($path === '/_reindex') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"failures":[],"timed_out":false}'));
-                }
-
-                if ($method === 'POST') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if ($method === 'DELETE') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if (str_starts_with($path, '/_alias/')) {
-                    return $request->response(new PsrResponse(200, [], json_encode([$this->source => new stdClass])));
-                }
-
-                if ($method === 'GET' && ! str_starts_with($path, '/_resolve')) {
-                    $aliasName = ltrim($path, '/');
-                    $data = [
-                        ($this->destination ?? $aliasName.'_concrete') => [
-                            'aliases' => [$aliasName => new stdClass],
-                            'mappings' => ['properties' => new stdClass],
-                            'settings' => ['index' => ['number_of_shards' => '1', 'number_of_replicas' => '0']],
-                        ],
-                    ];
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode($data)));
-                }
-
-                return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"indices":[]}'));
+        $settingsCalls = [];
+        $cluster = new FakeLifecycleCluster(serverless: true);
+        $cluster->seedIndex($sourceName, aliases: [$alias => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$settingsCalls): ?array {
+            if ($method === 'PUT' && str_ends_with($path, '/_settings')) {
+                $settingsCalls[] = $body;
             }
 
-            public function promise(ElasticsearchRequest $request): Promise
-            {
-                return new FulfilledPromise($this($request));
-            }
-
-            public function driver(): SearchEngine
-            {
-                return new Elasticsearch;
-            }
-
-            public function isServerless(): bool
-            {
-                return true;
-            }
-        };
+            return null;
+        });
 
         $index = new AliasedIndex($sourceName, $alias);
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $index->update(fn (Update $update): Update => $update);
 
         $afterReindex = array_values(array_filter(
-            $connection->settingsCalls,
+            $settingsCalls,
             fn ($s): bool => isset($s['refresh_interval'])
         ))[0] ?? [];
 
@@ -2392,79 +2394,22 @@ class IndexUpdateTest extends TestCase
         $dest = 'dst_'.uniqid();
         $alias = 'alias_'.uniqid();
 
-        $connection = new class($dest, $source) implements ElasticsearchConnection
-        {
-            public array $settingsCalls = [];
-
-            public function __construct(private string $dest, private string $source) {}
-
-            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
-            {
-                $path = rawurldecode($request->getUri()->getPath());
-                $method = $request->getMethod();
-
-                if ($method === 'PUT' && str_ends_with($path, '/_settings')) {
-                    $this->settingsCalls[] = json_decode((string) $request->getBody(), true) ?? [];
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if (str_starts_with($path, '/_alias/')) {
-                    return $request->response(new PsrResponse(200, [], json_encode([$this->source => new stdClass])));
-                }
-
-                if ($path === '/_tasks/node:1') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"completed":true,"response":{"failures":[],"timed_out":false}}'));
-                }
-
-                if ($path === '/_reindex') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"task":"node:1"}'));
-                }
-
-                if ($path === '/_aliases') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if ($method === 'DELETE') {
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
-                }
-
-                if ($method === 'GET' && ! str_starts_with($path, '/_resolve')) {
-                    $aliasName = ltrim($path, '/');
-                    $data = [
-                        $this->dest => [
-                            'aliases' => [$aliasName => new stdClass],
-                            'mappings' => ['properties' => new stdClass],
-                            'settings' => ['index' => ['number_of_shards' => '1', 'number_of_replicas' => '0']],
-                        ],
-                    ];
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode($data)));
-                }
-
-                return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"indices":[]}'));
+        $settingsCalls = [];
+        $cluster = new FakeLifecycleCluster(serverless: true);
+        $cluster->seedIndex($source, aliases: [$alias => ['is_write_index' => true]], settings: ['blocks' => ['write' => 'true']], count: 1);
+        $cluster->seedIndex($dest, count: 1);
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$settingsCalls): ?array {
+            if ($method === 'PUT' && str_ends_with($path, '/_settings')) {
+                $settingsCalls[] = $body;
             }
 
-            public function promise(ElasticsearchRequest $request): Promise
-            {
-                return new FulfilledPromise($this($request));
-            }
+            return null;
+        });
 
-            public function driver(): SearchEngine
-            {
-                return new Elasticsearch;
-            }
-
-            public function isServerless(): bool
-            {
-                return true;
-            }
-        };
-
-        $task = new IndexUpdateTask($connection, $source, $dest, $alias, $alias, 2);
+        $task = new IndexUpdateTask($cluster, $source, $dest, $alias, $alias, 2);
         $task->finish();
 
-        $settings = $connection->settingsCalls[0] ?? [];
+        $settings = $settingsCalls[0] ?? [];
         $this->assertSame('5s', $settings['refresh_interval']);
         $this->assertArrayNotHasKey('number_of_replicas', $settings);
     }

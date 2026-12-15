@@ -437,7 +437,7 @@ class Sigmie
 
                 /** @var ListedIndex $listedIndex */
                 foreach ($indices as $listedIndex) {
-                    if ($listedIndex->name === $indexName || in_array($indexName, $listedIndex->aliases)) {
+                    if ($listedIndex->name === $indexName || in_array($indexName, $listedIndex->aliases, true)) {
                         try {
                             $acknowledged = $this->deleteIndex($listedIndex->name) && $acknowledged;
                             // @codeCoverageIgnoreStart

@@ -45,6 +45,7 @@ use Sigmie\Languages\English\English;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Mappings\Types\Text;
 use Sigmie\Sigmie;
+use Sigmie\Tests\Support\FakeLifecycleCluster;
 use stdClass;
 use Throwable;
 
@@ -303,34 +304,27 @@ class IndexAddressedTest extends TestCase
     {
         $deletes = 0;
         $dest = '';
-        $connection = $this->createMock(ElasticsearchConnection::class);
-        $connection->method('driver')->willReturn(new Elasticsearch);
-        $connection->method('__invoke')->willReturnCallback(function (ElasticsearchRequest $request) use (&$deletes, &$dest): ElasticsearchResponse {
-            $path = $request->getUri()->getPath();
-            if ($request->getMethod() === 'PUT' && ! str_contains($path, '/_')) {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('movies_old', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path) use (&$deletes, &$dest, $cluster): ?array {
+            if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
                 $dest = ltrim($path, '/');
             }
 
-            if ($request->getMethod() === 'DELETE' && ++$deletes === 1) {
+            if ($method === 'DELETE' && $path === '/movies_old' && ++$deletes === 1) {
+                // Simulate the delete taking effect on the server and a replacement index
+                // being created with the same name while the response was lost in transit.
+                unset($cluster->indices['movies_old']);
+                $cluster->seedIndex('movies_old', aliases: ['other' => []]);
+
                 throw new RuntimeException('Lost delete response');
             }
 
-            if (str_ends_with($path, '/_block/write')) {
-                return $request->response(new PsrResponse(200, [], '{"shards_acknowledged":true}'));
-            }
-
-            $body = match ($path) {
-                '/movies' => [$dest => ['aliases' => ['movies' => []], 'settings' => ['index' => []], 'mappings' => []]],
-                '/_reindex' => ['took' => 1, 'total' => 0, 'created' => 0, 'timed_out' => false, 'failures' => []],
-                '/_alias/movies' => ['movies_old' => ['aliases' => ['movies' => []]]],
-                default => ['acknowledged' => true],
-            };
-            $status = $request->getMethod() === 'HEAD' ? 404 : 200;
-
-            return $request->response(new PsrResponse($status, [], json_encode($body)));
+            return null;
         });
+
         $source = new AliasedIndex('movies_old', 'movies');
-        $source->setElasticsearchConnection($connection);
+        $source->setElasticsearchConnection($cluster);
 
         $configure = fn (UpdateIndex $update): UpdateIndex => $update;
         try {
@@ -342,29 +336,32 @@ class IndexAddressedTest extends TestCase
 
         $this->assertSame($dest, $source->update($configure)->name);
         $this->assertSame(1, $deletes);
+        $this->assertArrayHasKey('movies_old', $cluster->indices);
     }
 
     public function test_sync_update_detects_a_later_alias_cutover(): void
     {
-        $connection = $this->createMock(ElasticsearchConnection::class);
-        $connection->method('driver')->willReturn(new Elasticsearch);
-        $connection->method('__invoke')->willReturnCallback(function (ElasticsearchRequest $request): ElasticsearchResponse {
-            $path = $request->getUri()->getPath();
-            if (str_ends_with($path, '/_block/write')) {
-                return $request->response(new PsrResponse(200, [], '{"shards_acknowledged":true}'));
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('movies_old', aliases: ['movies' => ['is_write_index' => true]]);
+        $swapped = false;
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$swapped, $cluster): ?array {
+            if ($method === 'POST' && $path === '/_aliases') {
+                foreach ($body['actions'] ?? [] as $action) {
+                    if (($action['add']['alias'] ?? null) === 'movies') {
+                        $swapped = true;
+                        $cluster->seedIndex('later', aliases: ['movies' => ['is_write_index' => true]]);
+                        unset($cluster->indices['movies_old']['aliases']['movies']);
+
+                        return ['acknowledged' => true];
+                    }
+                }
             }
 
-            $body = match ($path) {
-                '/movies' => ['later' => ['aliases' => ['movies' => []], 'settings' => ['index' => []], 'mappings' => []]],
-                '/_reindex' => ['took' => 1, 'total' => 0, 'created' => 0, 'timed_out' => false, 'failures' => []],
-                '/_alias/movies' => ['movies_old' => ['aliases' => ['movies' => []]]],
-                default => ['acknowledged' => true],
-            };
-
-            return $request->response(new PsrResponse(200, [], json_encode($body)));
+            return null;
         });
+
         $index = new AliasedIndex('movies_old', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
         $this->expectException(RebuildLost::class);
         $index->update(fn (UpdateIndex $update): UpdateIndex => $update);
     }
@@ -623,6 +620,7 @@ class IndexAddressedTest extends TestCase
     public function test_audit_list_indices_reads_dataset_size_from_the_cat_api(): void
     {
         $connection = $this->createMock(ElasticsearchConnection::class);
+        $connection->method('driver')->willReturn(new Elasticsearch);
         $connection->method('__invoke')->willReturnCallback(function (ElasticsearchRequest $request): ElasticsearchResponse {
             $row = [
                 'index' => 'movies', 'health' => 'green', 'status' => 'open', 'uuid' => 'es-uuid',
@@ -1131,6 +1129,9 @@ class IndexAddressedTest extends TestCase
             /** @var list<string> */
             public array $aliasTargets = ['movies_old'];
 
+            /** @var array<string, array<string, array<string, mixed>>> */
+            public array $retired = [];
+
             /** @var list<string> */
             public array $deletes = [];
 
@@ -1144,8 +1145,12 @@ class IndexAddressedTest extends TestCase
                     return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"count":3}'));
                 }
 
-                if ($method === 'HEAD' && str_starts_with($path, '/movies_old/_alias/')) {
-                    return $request->response(new PsrResponse(404));
+                if ($method === 'GET' && $path === '/movies_old') {
+                    $aliases = $this->retired['movies_old'] ?? [];
+
+                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode(
+                        $aliases === [] ? [] : ['movies_old' => ['aliases' => $aliases]],
+                    )));
                 }
 
                 if ($method === 'HEAD' && str_contains($path, '/_alias/')) {
@@ -1178,6 +1183,8 @@ class IndexAddressedTest extends TestCase
                         if (($action['add']['alias'] ?? null) === 'movies'
                             && ! in_array($action['add']['index'], $this->aliasTargets, true)) {
                             $this->aliasTargets[] = $action['add']['index'];
+                        } elseif (isset($action['add']) && str_starts_with($action['add']['alias'] ?? '', '.sigmie-retired-')) {
+                            $this->retired[$action['add']['index']][$action['add']['alias']] = ['is_hidden' => true];
                         }
                     }
 
@@ -1187,6 +1194,7 @@ class IndexAddressedTest extends TestCase
                 if ($method === 'DELETE') {
                     $name = trim($path, '/');
                     $this->deletes[] = $name;
+                    unset($this->retired[$name]);
                     $this->aliasTargets = array_values(array_filter(
                         $this->aliasTargets,
                         fn (string $index): bool => $index !== $name,
@@ -1231,6 +1239,9 @@ class IndexAddressedTest extends TestCase
             /** @var list<string> */
             public array $aliasTargets = ['movies_fast'];
 
+            /** @var array<string, array<string, array<string, mixed>>> */
+            public array $retired = [];
+
             /** @var list<string> */
             public array $deletes = [];
 
@@ -1246,6 +1257,14 @@ class IndexAddressedTest extends TestCase
 
                 if ($method === 'HEAD') {
                     return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], ''));
+                }
+
+                if ($method === 'GET' && $path === '/movies_old') {
+                    $aliases = $this->retired['movies_old'] ?? [];
+
+                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode(
+                        $aliases === [] ? [] : ['movies_old' => ['aliases' => $aliases]],
+                    )));
                 }
 
                 if ($method === 'GET' && in_array($path, ['/_alias/movies', '/movies'], true)) {
@@ -1272,6 +1291,8 @@ class IndexAddressedTest extends TestCase
                         if (($action['add']['alias'] ?? null) === 'movies'
                             && ! in_array($action['add']['index'], $this->aliasTargets, true)) {
                             $this->aliasTargets[] = $action['add']['index'];
+                        } elseif (isset($action['add']) && str_starts_with($action['add']['alias'] ?? '', '.sigmie-retired-')) {
+                            $this->retired[$action['add']['index']][$action['add']['alias']] = ['is_hidden' => true];
                         }
                     }
 
@@ -1279,7 +1300,9 @@ class IndexAddressedTest extends TestCase
                 }
 
                 if ($method === 'DELETE') {
-                    $this->deletes[] = trim($path, '/');
+                    $name = trim($path, '/');
+                    $this->deletes[] = $name;
+                    unset($this->retired[$name]);
 
                     return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
                 }
@@ -1345,6 +1368,9 @@ class IndexAddressedTest extends TestCase
             /** @var list<string> */
             public array $aliasTargets = ['10'];
 
+            /** @var array<string, array<string, array<string, mixed>>> */
+            public array $retired = [];
+
             /** @var list<string> */
             public array $deletes = [];
 
@@ -1360,6 +1386,14 @@ class IndexAddressedTest extends TestCase
 
                 if ($method === 'HEAD' && str_contains($path, '/_alias/')) {
                     return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], ''));
+                }
+
+                if ($method === 'GET' && $path === '/10') {
+                    $aliases = $this->retired['10'] ?? [];
+
+                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode(
+                        $aliases === [] ? [] : ['10' => ['aliases' => $aliases]],
+                    )));
                 }
 
                 if ($method === 'GET' && in_array($path, ['/_alias/films', '/films'], true)) {
@@ -1386,6 +1420,8 @@ class IndexAddressedTest extends TestCase
                         if (($action['add']['alias'] ?? null) === 'films'
                             && ! in_array($action['add']['index'], $this->aliasTargets, true)) {
                             $this->aliasTargets[] = $action['add']['index'];
+                        } elseif (isset($action['add']) && str_starts_with($action['add']['alias'] ?? '', '.sigmie-retired-')) {
+                            $this->retired[$action['add']['index']][$action['add']['alias']] = ['is_hidden' => true];
                         }
                     }
 
@@ -1393,7 +1429,9 @@ class IndexAddressedTest extends TestCase
                 }
 
                 if ($method === 'DELETE') {
-                    $this->deletes[] = trim($path, '/');
+                    $name = trim($path, '/');
+                    $this->deletes[] = $name;
+                    unset($this->retired[$name]);
 
                     return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], '{"acknowledged":true}'));
                 }
@@ -1429,68 +1467,27 @@ class IndexAddressedTest extends TestCase
      */
     public function a_null_replica_count_is_omitted_from_the_settings(): void
     {
-        $connection = new class implements ElasticsearchConnection
-        {
-            public array $bodies = [];
-
-            public string $destination = 'movies_new';
-
-            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
-            {
-                $raw = (string) $request->getBody();
-                $body = $raw === '' ? null : json_decode($raw, true);
-                if (is_array($body) && array_key_exists('refresh_interval', $body)) {
-                    $this->bodies[] = $body;
-                }
-
-                $path = rawurldecode($request->getUri()->getPath());
-                if ($request->getMethod() === 'PUT' && ! str_contains($path, '/_')) {
-                    $this->destination = ltrim($path, '/');
-                }
-
-                if (str_ends_with($path, '/_block/write')) {
-                    return $request->response(new PsrResponse(200, [], '{"shards_acknowledged":true}'));
-                }
-
-                $json = match ($path) {
-                    '/_reindex' => str_contains($request->getUri()->getQuery(), 'wait_for_completion=false')
-                        ? '{"task":"node:1"}'
-                        : '{"took":1,"total":0,"created":0,"timed_out":false,"failures":[]}',
-                    '/_tasks/node:1' => '{"completed":true,"response":{"took":1,"total":0,"created":0,"timed_out":false,"failures":[]}}',
-                    '/_alias/movies' => '{"movies_old":{"aliases":{"movies":{}}}}',
-                    '/movies' => '{"'.$this->destination.'":{"aliases":{"movies":{}},"mappings":{"properties":{}},"settings":{"index":{"number_of_shards":"1","number_of_replicas":"1"}}}}',
-                    default => '{"acknowledged":true}',
-                };
-
-                return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], $json));
+        $bodies = [];
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('movies_old', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$bodies): ?array {
+            if ($method === 'PUT' && str_ends_with($path, '/_settings') && array_key_exists('refresh_interval', $body)) {
+                $bodies[] = $body;
             }
 
-            public function promise(ElasticsearchRequest $request): Promise
-            {
-                return new FulfilledPromise($this($request));
-            }
-
-            public function driver(): SearchEngine
-            {
-                return new Elasticsearch;
-            }
-
-            public function isServerless(): bool
-            {
-                return false;
-            }
-        };
+            return null;
+        });
 
         $index = new AliasedIndex('movies_old', 'movies');
-        $index->setElasticsearchConnection($connection);
-        $index->update(fn ($update) => $update->serverless(true));
+        $index->setElasticsearchConnection($cluster);
+        $updated = $index->update(fn ($update) => $update->serverless(true));
 
-        $this->assertSame(['refresh_interval' => '1s'], $connection->bodies[0]);
+        $this->assertSame(['refresh_interval' => '1s'], $bodies[0]);
 
-        $task = new IndexUpdateTask($connection, 'movies_old', $connection->destination, 'movies', 'movies', null);
+        $task = $updated->asyncUpdate(fn ($update) => $update->serverless(true));
         $task->finish();
 
-        $this->assertSame(['refresh_interval' => '1s'], $connection->bodies[1]);
+        $this->assertSame(['refresh_interval' => '1s'], $bodies[1]);
     }
 
     /**
@@ -1498,73 +1495,19 @@ class IndexAddressedTest extends TestCase
      */
     public function a_declared_refresh_interval_survives_the_update(): void
     {
-        $connection = new class implements ElasticsearchConnection
-        {
-            /** @var list<array{path: string, body: array<string, mixed>}> */
-            public array $writes = [];
-
-            public ?string $created = null;
-
-            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
-            {
-                $path = rawurldecode($request->getUri()->getPath());
-                $method = $request->getMethod();
-                $body = json_decode((string) $request->getBody(), true);
-
-                if ($method === 'PUT' && is_array($body) && (array_key_exists('refresh_interval', $body) || isset($body['settings']['refresh_interval']))) {
-                    $this->writes[] = ['path' => $path, 'body' => $body['settings'] ?? $body];
-                }
-
-                if ($method === 'PUT' && ! str_contains($path, '/_')) {
-                    $this->created = trim($path, '/');
-                }
-
-                if ($path === '/movies') {
-                    $name = $this->created ?? 'movies_new';
-
-                    return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], (string) json_encode([
-                        $name => [
-                            'aliases' => ['movies' => new stdClass],
-                            'mappings' => ['properties' => new stdClass],
-                            'settings' => ['index' => ['number_of_shards' => '1', 'number_of_replicas' => '3']],
-                        ],
-                    ])));
-                }
-
-                if (str_ends_with($path, '/_block/write')) {
-                    return $request->response(new PsrResponse(200, [], '{"shards_acknowledged":true}'));
-                }
-
-                $json = match ($path) {
-                    '/_reindex' => str_contains($request->getUri()->getQuery(), 'wait_for_completion=false')
-                        ? '{"task":"node:1"}'
-                        : '{"took":1,"total":0,"created":0,"timed_out":false,"failures":[]}',
-                    '/_tasks/node:1' => '{"completed":true,"response":{"took":1,"total":0,"created":0,"timed_out":false,"failures":[]}}',
-                    '/_alias/movies' => '{"movies_old":{"aliases":{"movies":{}}}}',
-                    default => '{"acknowledged":true}',
-                };
-
-                return $request->response(new PsrResponse(200, ['Content-Type' => 'application/json'], $json));
+        $writes = [];
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('movies_old', aliases: ['movies' => ['is_write_index' => true]]);
+        $cluster->intercept(function (string $method, string $path, array $body) use (&$writes): ?array {
+            if ($method === 'PUT' && (array_key_exists('refresh_interval', $body) || isset($body['settings']['refresh_interval']))) {
+                $writes[] = ['path' => $path, 'body' => $body['settings'] ?? $body];
             }
 
-            public function promise(ElasticsearchRequest $request): Promise
-            {
-                return new FulfilledPromise($this($request));
-            }
-
-            public function driver(): SearchEngine
-            {
-                return new Elasticsearch;
-            }
-
-            public function isServerless(): bool
-            {
-                return false;
-            }
-        };
+            return null;
+        });
 
         $index = new AliasedIndex('movies_old', 'movies');
-        $index->setElasticsearchConnection($connection);
+        $index->setElasticsearchConnection($cluster);
 
         $props = new NewProperties;
         $props->title('title');
@@ -1578,14 +1521,14 @@ class IndexAddressedTest extends TestCase
             return $update;
         };
 
-        $index->update($declare);
+        $updated = $index->update($declare);
 
         $created = array_values(array_filter(
-            $connection->writes,
+            $writes,
             fn (array $write): bool => ! str_contains($write['path'], '/_settings'),
         ));
         $restored = array_values(array_filter(
-            $connection->writes,
+            $writes,
             fn (array $write): bool => str_contains($write['path'], '/_settings'),
         ));
 
@@ -1595,12 +1538,12 @@ class IndexAddressedTest extends TestCase
         $this->assertSame('30s', $restored[0]['body']['refresh_interval']);
         $this->assertSame(3, $restored[0]['body']['number_of_replicas']);
 
-        $packed = $index->asyncUpdate($declare)->pack();
+        $packed = $updated->asyncUpdate($declare)->pack();
         $this->assertSame('30s', $packed['requested_refresh']);
-        IndexUpdateTask::unpack($connection, $packed)->finish();
+        $afterAsync = IndexUpdateTask::unpack($cluster, $packed)->finish();
 
         $restored = array_values(array_filter(
-            $connection->writes,
+            $writes,
             fn (array $write): bool => str_contains($write['path'], '/_settings'),
         ));
         $last = $restored[array_key_last($restored)]['body'];
@@ -1608,25 +1551,25 @@ class IndexAddressedTest extends TestCase
         $this->assertSame('30s', $last['refresh_interval']);
         $this->assertSame(3, $last['number_of_replicas']);
 
-        $before = count($connection->writes);
-        $index->update(function (UpdateIndex $update): UpdateIndex {
+        $before = count($writes);
+        $afterExplicit = $afterAsync->update(function (UpdateIndex $update): UpdateIndex {
             $update->replicas(3);
             $update->config('refresh_interval', '-1');
 
             return $update;
         });
         $explicit = array_values(array_filter(
-            array_slice($connection->writes, $before),
+            array_slice($writes, $before),
             fn (array $write): bool => str_contains($write['path'], '/_settings'),
         ));
 
         $this->assertSame('-1', $explicit[0]['body']['refresh_interval']);
         $this->assertSame(3, $explicit[0]['body']['number_of_replicas']);
 
-        $before = count($connection->writes);
-        $index->update(fn (UpdateIndex $update): UpdateIndex => $update->replicas(3));
+        $before = count($writes);
+        $afterExplicit->update(fn (UpdateIndex $update): UpdateIndex => $update->replicas(3));
         $omitted = array_values(array_filter(
-            array_slice($connection->writes, $before),
+            array_slice($writes, $before),
             fn (array $write): bool => str_contains($write['path'], '/_settings'),
         ));
 
@@ -1868,11 +1811,13 @@ class IndexAddressedTest extends TestCase
 
     public function test_unsuccessful_completed_task_restores_source_writes(): void
     {
+        $owner = '.sigmie-update-external-'.hash('sha256', "node:1\0dest");
         $connection = $this->indexResponses([
-            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"response":{"failures":[],"timed_out":false,"updated":1}}'),
-            'HEAD /source' => new PsrResponse(200),
-            'PUT /source/_settings' => new PsrResponse(200, [], '{"acknowledged":true}'),
-        ], ['PUT /source/_settings' => ['index' => ['blocks.write' => false]]], requestCount: 3);
+            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"task":{"action":"indices:data/write/reindex","description":"reindex from [source] to [dest]"},"response":{"failures":[],"timed_out":false,"updated":1}}'),
+            'GET /source' => new PsrResponse(200, [], '{"source":{"aliases":{"movies":{}},"settings":{"index":{"blocks":{"write":"true"}}},"mappings":{}}}'),
+            'POST /_aliases' => new PsrResponse(200, [], '{"acknowledged":true}'),
+            'PUT /'.$owner.'/_settings' => new PsrResponse(200, [], '{"acknowledged":true}'),
+        ], ['PUT /'.$owner.'/_settings' => ['index' => ['blocks.write' => false]]], requestCount: 5);
         $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 0, task: 'node:1');
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('Reindex did not complete successfully.');
@@ -2006,11 +1951,10 @@ class IndexAddressedTest extends TestCase
 
     public function test_rebuild_does_not_delete_a_source_if_retirement_cannot_be_confirmed(): void
     {
-        $retired = '.sigmie-retired-'.hash('sha256', 'dest');
         $connection = $this->indexResponses([
             'HEAD /_alias/movies' => new PsrResponse(200),
             'GET /_alias/movies' => new PsrResponse(200, [], '{"dest":{"aliases":{"movies":{}}}}'),
-            'HEAD /source/_alias/'.$retired => new PsrResponse(204),
+            'GET /source' => new PsrResponse(204),
         ]);
         $rebuild = new IndexRebuild($connection, 'movies', 'dest', 0, startedOn: ['source']);
         $this->expectException(RuntimeException::class);
@@ -2025,7 +1969,7 @@ class IndexAddressedTest extends TestCase
         $lock = '.sigmie-update-lock-'.hash('sha256', 'source');
         $error = new ElasticsearchException(['type' => 'security_exception'], 403);
         $connection = $this->indexResponses([
-            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"response":{"failures":[],"timed_out":false,"updated":1}}'),
+            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"task":{"action":"indices:data/write/reindex","description":"reindex from [source] to [dest]"},"response":{"failures":[],"timed_out":false,"updated":1}}'),
             'PUT /'.$owner.'/_settings' => new ElasticsearchException(['type' => 'index_not_found_exception'], 404),
             'DELETE /dest/_alias/'.$lock => $error,
         ]);
@@ -2039,10 +1983,10 @@ class IndexAddressedTest extends TestCase
     {
         $connection = $this->indexResponses([
             'HEAD /_alias/movies' => new PsrResponse(404),
-            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"response":{"failures":[],"timed_out":false}}'),
+            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"task":{"action":"indices:data/write/reindex","description":"reindex from [source] to [dest]"},"response":{"failures":[],"timed_out":false}}'),
             'PUT /dest/_settings' => new PsrResponse(200, [], '{}'),
         ]);
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 0, task: 'node:1');
+        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'movies', 0, task: 'node:1', ownsUpdateLock: true);
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage("Destination settings for 'dest' were not acknowledged.");
 
@@ -2064,10 +2008,10 @@ class IndexAddressedTest extends TestCase
         $connection = $this->indexResponses([
             'HEAD /_alias/new-movies' => new PsrResponse(200),
             'GET /_alias/new-movies' => new PsrResponse(200, [], '{"occupied":{"aliases":{"new-movies":{}}}}'),
-            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"response":{"failures":[],"timed_out":false}}'),
+            'GET /_tasks/node%3A1' => new PsrResponse(200, [], '{"completed":true,"task":{"action":"indices:data/write/reindex","description":"reindex from [source] to [dest]"},"response":{"failures":[],"timed_out":false}}'),
             'PUT /dest/_settings' => new PsrResponse(200, [], '{"acknowledged":true}'),
         ]);
-        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'new-movies', 0, task: 'node:1');
+        $task = new IndexUpdateTask($connection, 'source', 'dest', 'movies', 'new-movies', 0, task: 'node:1', ownsUpdateLock: true);
         $this->expectException(AliasAlreadyExists::class);
         $this->expectExceptionMessage("An index with alias 'new-movies' already exists.");
 

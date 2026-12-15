@@ -267,24 +267,55 @@ trait Actions
             return true;
         }
 
+        $targetBytes = 5 * 1024 * 1024;
         $body = [];
+        $bytes = 0;
+        $items = [];
+
         foreach ($ids as $id) {
-            $body = [
-                ...$body,
-                ['delete' => ['_index' => $indexName, '_id' => $id]],
-            ];
+            $operation = ['delete' => ['_index' => $indexName, '_id' => $id]];
+            $size = strlen(NdJSONRequest::encode([$operation]));
+
+            if ($body !== [] && $bytes + $size > $targetBytes) {
+                array_push($items, ...$this->deleteDocumentsBatch($indexName, $body, $refresh));
+                $body = [];
+                $bytes = 0;
+            }
+
+            $body[] = $operation;
+            $bytes += $size;
         }
 
-        $response = $this->bulkAPICall($indexName, $body, $refresh);
+        if ($body !== []) {
+            array_push($items, ...$this->deleteDocumentsBatch($indexName, $body, $refresh));
+        }
 
-        $response->assertItemsSucceeded();
+        Bulk::assertOperationsSucceeded($items);
 
-        foreach ($response->items() as $item) {
+        foreach ($items as $item) {
             if (($item['delete']['status'] ?? 0) >= 400 || ($item['delete']['result'] ?? null) !== 'deleted') {
                 return false;
             }
         }
 
         return true;
+    }
+
+    private function deleteDocumentsBatch(string $indexName, array $body, string $refresh): array
+    {
+        try {
+            return $this->bulkAPICall($indexName, $body, $refresh)->items();
+        } catch (ElasticsearchException $elasticsearchException) {
+            if ($elasticsearchException->getCode() !== 413 || count($body) < 2) {
+                throw $elasticsearchException;
+            }
+
+            $middle = intdiv(count($body), 2);
+
+            return [
+                ...$this->deleteDocumentsBatch($indexName, array_slice($body, 0, $middle), $refresh),
+                ...$this->deleteDocumentsBatch($indexName, array_slice($body, $middle), $refresh),
+            ];
+        }
     }
 }
