@@ -90,17 +90,17 @@ class JinaClipApi implements EmbeddingsApi
      */
     public function promiseEmbed(string $text, int $dimensions): PromiseInterface
     {
-        return $this->promiseEmbedWithModality($text, $dimensions, null);
+        return $this->promiseEmbedWithModality($text, null);
     }
 
     public function promiseEmbedText(string $text, int $dimensions): PromiseInterface
     {
-        return $this->promiseEmbedWithModality($text, $dimensions, 'text');
+        return $this->promiseEmbedWithModality($text, 'text');
     }
 
     public function promiseEmbedImage(string $image, int $dimensions): PromiseInterface
     {
-        return $this->promiseEmbedWithModality($image, $dimensions, 'image');
+        return $this->promiseEmbedWithModality($image, 'image');
     }
 
     public function model(): string
@@ -122,7 +122,7 @@ class JinaClipApi implements EmbeddingsApi
         return ApiResponse::resizeEmbedding(ApiResponse::jinaEmbeddings($response, 1)[0], $dimensions);
     }
 
-    private function promiseEmbedWithModality(string $value, int $dimensions, ?string $modality): PromiseInterface
+    private function promiseEmbedWithModality(string $value, ?string $modality): PromiseInterface
     {
         return $this->client->postAsync('post', [
             RequestOptions::JSON => ['data' => [$this->input($value, $modality)], 'execEndpoint' => '/'],

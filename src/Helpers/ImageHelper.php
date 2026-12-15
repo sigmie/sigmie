@@ -292,9 +292,11 @@ class ImageHelper
             if (defined('CURLOPT_PROTOCOLS') && defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
                 $curlOptions[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
             }
+
             if (defined('CURLOPT_REDIR_PROTOCOLS') && defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
                 $curlOptions[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
             }
+
             if (filter_var($host, FILTER_VALIDATE_IP) === false && defined('CURLOPT_RESOLVE')) {
                 $formattedIps = array_map(
                     static fn (string $ip): string => str_contains($ip, ':') ? '['.$ip.']' : $ip,
@@ -302,6 +304,7 @@ class ImageHelper
                 );
                 $curlOptions[CURLOPT_RESOLVE] = [sprintf('%s:%d:%s', $host, $port, implode(',', $formattedIps))];
             }
+
             if ($curlOptions !== []) {
                 $options['curl'] = $curlOptions;
             }
@@ -407,6 +410,7 @@ class ImageHelper
             if ($ascii === false || $ascii === '') {
                 throw new Exception('Failed to fetch image from URL: '.$originalUrl);
             }
+
             $host = $ascii;
         }
 
@@ -451,6 +455,7 @@ class ImageHelper
                 if (is_string($record['ip'] ?? null) && $record['ip'] !== '') {
                     $ipv4[] = $record['ip'];
                 }
+
                 if (is_string($record['ipv6'] ?? null) && $record['ipv6'] !== '') {
                     $ipv6[] = $record['ipv6'];
                 }
@@ -461,7 +466,7 @@ class ImageHelper
             $fallback = @gethostbynamel($host);
             if (is_array($fallback)) {
                 foreach ($fallback as $ip) {
-                    if (is_string($ip) && $ip !== '') {
+                    if ($ip !== '') {
                         $ipv4[] = $ip;
                     }
                 }

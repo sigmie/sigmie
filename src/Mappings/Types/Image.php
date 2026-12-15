@@ -59,7 +59,11 @@ class Image extends Text
      */
     protected function isValidImageSource(string $value): bool
     {
-        return ImageHelper::isUrl($value) || ImageHelper::isBase64($value);
+        if (ImageHelper::isUrl($value)) {
+            return true;
+        }
+
+        return ImageHelper::isBase64($value);
     }
 
     /**

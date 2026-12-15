@@ -200,6 +200,10 @@ class FakeClipApi extends FakeEmbeddingsApi
      */
     protected function isImageSource(string $text): bool
     {
-        return ImageHelper::isUrl($text) || ImageHelper::isBase64($text);
+        if (ImageHelper::isUrl($text)) {
+            return true;
+        }
+
+        return ImageHelper::isBase64($text);
     }
 }
