@@ -80,8 +80,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $firstHandle->update($configure);
             $this->fail('Expected simulated crash while polling.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Worker crashed while polling', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Worker crashed while polling', $runtimeException->getMessage());
         }
 
         // Fresh handle with no in-memory state resumes polling the exact same task without re-copying.
@@ -126,8 +126,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $handle1->update($configure);
             $this->fail('Expected unconfirmed 500 error.');
-        } catch (ElasticsearchException $e) {
-            $this->assertSame(500, $e->getCode());
+        } catch (ElasticsearchException $elasticsearchException) {
+            $this->assertSame(500, $elasticsearchException->getCode());
         }
 
         $this->assertNotNull($firstDest);
@@ -150,6 +150,7 @@ class IndexLifecycleRecoveryTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], count: 4);
+
         $reindexAttempts = 0;
         $created = [];
 
@@ -181,6 +182,7 @@ class IndexLifecycleRecoveryTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], count: 6);
+
         $pollCalls = 0;
 
         $cluster->intercept(function (string $method, string $path, array $body, string $query) use (&$pollCalls, $cluster): ?array {
@@ -238,8 +240,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $handle1->update($configure);
             $this->fail('Expected crash before cutover.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Crashed right before cutover', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Crashed right before cutover', $runtimeException->getMessage());
         }
 
         // Fresh handle skips polling and reindex and resumes straight at cutover.
@@ -282,8 +284,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $handle1->update($configure);
             $this->fail('Expected failure deleting retired source.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Network failure deleting retired source', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Network failure deleting retired source', $runtimeException->getMessage());
         }
 
         $finishAlias = '.sigmie-update-finish-'.hash('sha256', (string) $dest);
@@ -349,8 +351,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $index->update(fn (UpdateIndex $update): UpdateIndex => $update);
             $this->fail('Expected competing lock error.');
-        } catch (ElasticsearchException $e) {
-            $this->assertSame(400, $e->getCode());
+        } catch (ElasticsearchException $elasticsearchException) {
+            $this->assertSame(400, $elasticsearchException->getCode());
         }
 
         // Only source and competing_dest remain — our unclaimed destination was cleaned up.
@@ -361,6 +363,7 @@ class IndexLifecycleRecoveryTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+
         $lock = '.sigmie-update-lock-'.hash('sha256', 'source');
         $cluster->seedIndex('competing_dest', aliases: [$lock => ['is_hidden' => true, 'is_write_index' => true]]);
 
@@ -370,8 +373,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $index->asyncUpdate(fn (UpdateIndex $update): UpdateIndex => $update);
             $this->fail('Expected competing lock error.');
-        } catch (ElasticsearchException $e) {
-            $this->assertSame(400, $e->getCode());
+        } catch (ElasticsearchException $elasticsearchException) {
+            $this->assertSame(400, $elasticsearchException->getCode());
         }
 
         $this->assertSame(['source', 'competing_dest'], array_keys($cluster->indices));
@@ -396,8 +399,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $task->finish();
             $this->fail('Expected mismatched task identity rejection.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Completed reindex task does not match the packed physical indices.', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Completed reindex task does not match the packed physical indices.', $runtimeException->getMessage());
         }
 
         // Source remains live and write-blocked (never unblocked or swapped).
@@ -537,8 +540,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $task->finish();
             $this->fail('Expected post-claim write-block check to fail.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Source writes reopened before the external update could claim its lock.', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Source writes reopened before the external update could claim its lock.', $runtimeException->getMessage());
         }
 
         // Neither the external owner alias nor the update lock alias may leak.
@@ -566,8 +569,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $task->isCompleted();
             $this->fail('Expected reindex failure.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Reindex did not complete successfully.', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Reindex did not complete successfully.', $runtimeException->getMessage());
         }
 
         $this->assertSame('true', $cluster->indices['source']['settings']['index']['blocks']['write']);
@@ -661,8 +664,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $handle1->update($configure);
             $this->fail('Expected crash during post-cutover retirement.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Crashed after restoring metadata block', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Crashed after restoring metadata block', $runtimeException->getMessage());
         }
 
         // Finish alias was already removed before restoring blocks.read_only_allow_delete,
@@ -698,6 +701,7 @@ class IndexLifecycleRecoveryTest extends TestCase
         // Also verify IndexRebuild::finish() defers blocks.read_only_allow_delete past moveAlias().
         $cluster2 = new FakeLifecycleCluster;
         $cluster2->seedIndex('old_gen', aliases: ['books' => ['is_write_index' => true]], count: 1);
+
         $rebuild = (new NewIndex($cluster2))->alias('books')->config('blocks.read_only_allow_delete', true)->startRebuild();
         $cluster2->indices[$rebuild->name]['count'] = 1;
         $promoted = $rebuild->finish(1);
@@ -847,6 +851,7 @@ class IndexLifecycleRecoveryTest extends TestCase
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('movies_1', aliases: []);
         $cluster->seedIndex('movies_2', aliases: ['movies' => ['is_write_index' => true]]);
+
         $stale = new AliasedIndex('movies_1', 'movies');
         $stale->setElasticsearchConnection($cluster);
 
@@ -861,28 +866,30 @@ class IndexLifecycleRecoveryTest extends TestCase
         // 2. Replaced UUID -> rejected
         $cluster2 = new FakeLifecycleCluster;
         $cluster2->seedIndex('movies_1', aliases: ['movies' => ['is_write_index' => true]], uuid: 'new-uuid');
+
         $oldUuidHandle = new AliasedIndex('movies_1', 'movies', raw: ['settings' => ['index' => ['uuid' => 'old-uuid']]]);
         $oldUuidHandle->setElasticsearchConnection($cluster2);
 
         try {
             $oldUuidHandle->delete();
             $this->fail('Expected UUID mismatch rejection.');
-        } catch (RuntimeException $e) {
-            $this->assertSame("Index 'movies_1' was replaced.", $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame("Index 'movies_1' was replaced.", $runtimeException->getMessage());
             $this->assertArrayHasKey('movies_1', $cluster2->indices);
         }
 
         // 3. Extra alias on index -> rejected
         $cluster3 = new FakeLifecycleCluster;
         $cluster3->seedIndex('movies_1', aliases: ['movies' => ['is_write_index' => true], 'extra' => []]);
+
         $shared = new AliasedIndex('movies_1', 'movies');
         $shared->setElasticsearchConnection($cluster3);
 
         try {
             $shared->delete();
             $this->fail('Expected extra-alias rejection.');
-        } catch (RuntimeException $e) {
-            $this->assertStringContainsString("also serves alias 'extra'", $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertStringContainsString("also serves alias 'extra'", $runtimeException->getMessage());
             $this->assertArrayHasKey('movies_1', $cluster3->indices);
         }
     }
@@ -899,8 +906,8 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $rebuild->finish();
             $this->fail('Expected cleanup to reject source that gained another alias.');
-        } catch (RuntimeException $e) {
-            $this->assertSame("Index 'source' gained another alias before cleanup.", $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame("Index 'source' gained another alias before cleanup.", $runtimeException->getMessage());
         }
 
         $this->assertArrayHasKey('source', $cluster->indices);
@@ -1017,15 +1024,15 @@ class IndexLifecycleRecoveryTest extends TestCase
         try {
             $index->update(fn (UpdateIndex $update): UpdateIndex => $update);
             $this->fail('Expected non-positive max_result_window rejection on update().');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Source max_result_window must be positive.', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Source max_result_window must be positive.', $runtimeException->getMessage());
         }
 
         try {
             $index->asyncUpdate(fn (UpdateIndex $update): UpdateIndex => $update);
             $this->fail('Expected non-positive max_result_window rejection on asyncUpdate().');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Source max_result_window must be positive.', $e->getMessage());
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('Source max_result_window must be positive.', $runtimeException->getMessage());
         }
     }
 }

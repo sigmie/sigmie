@@ -150,6 +150,7 @@ class IndexUpdateTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], mappings: ['_source' => ['enabled' => false]]);
+
         $allocated = false;
         $cluster->intercept(function (string $method, string $path) use (&$allocated): ?array {
             if ($method === 'PUT' && ! str_contains(ltrim($path, '/'), '/')) {
@@ -366,15 +367,13 @@ class IndexUpdateTest extends TestCase
                 $destination = ltrim($path, '/');
             }
 
-            if ($method === 'DELETE' && $path === '/source') {
-                if (++$deletions === 1) {
-                    // The first deletion took effect despite the missing acknowledgement,
-                    // and a replacement index with the same name now exists.
-                    unset($cluster->indices['source']);
-                    $cluster->seedIndex('source', aliases: ['other' => []]);
+            if ($method === 'DELETE' && $path === '/source' && ++$deletions === 1) {
+                // The first deletion took effect despite the missing acknowledgement,
+                // and a replacement index with the same name now exists.
+                unset($cluster->indices['source']);
+                $cluster->seedIndex('source', aliases: ['other' => []]);
 
-                    return ['acknowledged' => false];
-                }
+                return ['acknowledged' => false];
             }
 
             return null;
@@ -581,6 +580,7 @@ class IndexUpdateTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]]);
+
         $checked = false;
         $cluster->intercept(function (string $method, string $path, array $body) use (&$checked): PsrResponse|array|null {
             if ($method === 'GET' && $path === '/_alias/movies') {

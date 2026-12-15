@@ -221,7 +221,7 @@ class AliasedIndex extends Index
 
             if ($hasBlockingOwner) {
                 $destination = $this->getIndex($this->updateLock($current->name));
-                if ($destination === null) {
+                if (! $destination instanceof Index) {
                     throw new RuntimeException('Source is owned by an update without a recoverable lock.');
                 }
 
@@ -560,7 +560,7 @@ class AliasedIndex extends Index
 
         try {
             $this->applyAliasActions($this->alias, $actions);
-        } catch (Throwable $error) {
+        } catch (Throwable $throwable) {
             $verified = false;
             if ($previous !== null) {
                 try {
@@ -572,7 +572,7 @@ class AliasedIndex extends Index
             }
 
             if (! $verified) {
-                $this->rollbackBlockingCopy($error, $copy);
+                $this->rollbackBlockingCopy($throwable, $copy);
             }
         }
 
@@ -602,8 +602,8 @@ class AliasedIndex extends Index
                 $this->indexAPICall($copyAlias.'/_settings', 'PUT', ['final_pipeline' => '_none']);
                 $copy['final_pipeline'] = $pipeline;
             }
-        } catch (Throwable $error) {
-            $this->rollbackBlockingCopy($error, $copy);
+        } catch (Throwable $throwable) {
+            $this->rollbackBlockingCopy($throwable, $copy);
         }
 
         $copy['block_requested'] = true;
@@ -611,8 +611,8 @@ class AliasedIndex extends Index
         try {
             $this->blockWrites($owner);
             $this->refreshIndex($this->name);
-        } catch (Throwable $error) {
-            $this->rollbackBlockingCopy($error, $copy);
+        } catch (Throwable $throwable) {
+            $this->rollbackBlockingCopy($throwable, $copy);
         }
 
         return $copy;
@@ -678,9 +678,9 @@ class AliasedIndex extends Index
     {
         try {
             $this->recordBlockingTask($task, $definitionId, $ready);
-        } catch (Throwable $error) {
-            if (! $this->isLostReply($error)) {
-                throw $error;
+        } catch (Throwable $throwable) {
+            if (! $this->isLostReply($throwable)) {
+                throw $throwable;
             }
 
             $this->recordBlockingTask($task, $definitionId, $ready);
@@ -1004,9 +1004,15 @@ class AliasedIndex extends Index
         }
 
         if ($error instanceof ElasticsearchException) {
-            return $error->json('acknowledged') === false
-                || in_array($error->json('type'), ['invalid_json_response', 'invalid_gzip_response'], true)
-                || in_array($error->getCode(), [408, 502, 503, 504], true);
+            if ($error->json('acknowledged') === false) {
+                return true;
+            }
+
+            if (in_array($error->json('type'), ['invalid_json_response', 'invalid_gzip_response'], true)) {
+                return true;
+            }
+
+            return in_array($error->getCode(), [408, 502, 503, 504], true);
         }
 
         return false;

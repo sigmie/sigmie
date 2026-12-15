@@ -45,7 +45,7 @@ class FakeLifecycleCluster implements ElasticsearchConnection
     private int $taskCounter = 0;
 
     /** @var (callable(string, string, mixed, string, self): (ElasticsearchResponse|PsrResponse|array<string, mixed>|null))|null */
-    private $interceptor = null;
+    private $interceptor;
 
     public function __construct(
         private SearchEngine $driver = new Elasticsearch,
@@ -627,9 +627,15 @@ class FakeLifecycleCluster implements ElasticsearchConnection
 
     private function hasMetadataBlock(array $blocks): bool
     {
-        return $this->isEnabled($blocks['read_only'] ?? false)
-            || $this->isEnabled($blocks['read_only_allow_delete'] ?? false)
-            || $this->isEnabled($blocks['metadata'] ?? false);
+        if ($this->isEnabled($blocks['read_only'] ?? false)) {
+            return true;
+        }
+
+        if ($this->isEnabled($blocks['read_only_allow_delete'] ?? false)) {
+            return true;
+        }
+
+        return $this->isEnabled($blocks['metadata'] ?? false);
     }
 
     private function isEnabled(mixed $value): bool

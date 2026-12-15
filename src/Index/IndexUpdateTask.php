@@ -234,7 +234,7 @@ class IndexUpdateTask
         $owner = $this->externalOwnerAlias($this->task, $this->dest);
         $lock = $this->updateLock($this->source);
         $index = $this->getIndex($this->source);
-        if ($index === null || $index->name !== $this->source) {
+        if (! $index instanceof Index || $index->name !== $this->source) {
             return;
         }
 
@@ -271,7 +271,7 @@ class IndexUpdateTask
         $owner = $this->externalOwnerAlias($this->task, $this->dest);
         $lock = $this->updateLock($this->source);
         $destination = $this->getIndex($this->dest);
-        if ($destination === null || $destination->name !== $this->dest) {
+        if (! $destination instanceof Index || $destination->name !== $this->dest) {
             throw new RuntimeException('Packed update destination is not a physical index.');
         }
 
