@@ -4013,6 +4013,7 @@ class AnalyticsTest extends TestCase
     {
         $props = new NewProperties;
         $props->date('created_at');
+
         $analytics = fn (): Analytics => (new Analytics(new NewQuery($this->disconnectedConnection(), 'orders'), $props, 'created_at'))
             ->from(new DateTimeImmutable('2026-01-01T00:00:00Z'))
             ->to(new DateTimeImmutable('2026-01-02T00:00:00Z'));

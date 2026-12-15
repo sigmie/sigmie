@@ -367,8 +367,8 @@ class NewSearch extends AbstractSearchBuilder implements LazyIterableQuery, Mult
         if ($this->searchContext->highlightEscapeTags === null) {
             $token = bin2hex(random_bytes(8));
             $this->searchContext->highlightEscapeTags = [
-                "\u{E000}sigmie_pre_{$token}\u{E001}",
-                "\u{E000}sigmie_post_{$token}\u{E001}",
+                sprintf("\u{E000}sigmie_pre_%s\u{E001}", $token),
+                sprintf("\u{E000}sigmie_post_%s\u{E001}", $token),
             ];
         }
 

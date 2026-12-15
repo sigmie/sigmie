@@ -84,10 +84,10 @@ class Retention extends Widget
             return $bucket['key'] >= $cohort['key'];
         }
 
-        return self::wallClockMillis($bucket['key'], $this->timeZone) >= self::wallClockMillis($cohort['key'], $this->cohortTimeZone);
+        return $this->wallClockMillis($bucket['key'], $this->timeZone) >= $this->wallClockMillis($cohort['key'], $this->cohortTimeZone);
     }
 
-    private static function wallClockMillis(int|float $epochMillis, ?string $timeZone): int|float
+    private function wallClockMillis(int|float $epochMillis, ?string $timeZone): int|float
     {
         if ($timeZone === null) {
             return $epochMillis;

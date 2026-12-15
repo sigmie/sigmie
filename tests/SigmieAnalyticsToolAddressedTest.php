@@ -33,6 +33,7 @@ use Sigmie\Mappings\Types\OpenSearchNestedVector;
 use Sigmie\Parse\SortParser;
 use Sigmie\Query\Aggregations\Enums\CalendarInterval;
 use Sigmie\Query\NewQuery;
+use Sigmie\Query\Queries\Compound\Boolean;
 use Sigmie\Query\Queries\Query;
 use Sigmie\Search\Formatters\SigmieSearchResponse;
 use Sigmie\Search\NewSearch;
@@ -965,7 +966,7 @@ class SigmieAnalyticsToolAddressedTest extends TestCase
     public function test_opensearch_nested_vector_cosine_script_clamps_non_negative_scores(): void
     {
         $vector = new OpenSearchNestedVector('embedding', dims: 4, similarity: VectorSimilarity::Cosine);
-        $queries = $vector->vectorQueries([1.0, 0.0, 0.0, 0.0], 5, new \Sigmie\Query\Queries\Compound\Boolean);
+        $queries = $vector->vectorQueries([1.0, 0.0, 0.0, 0.0], 5, new Boolean);
         $raw = $queries[0]->toRaw();
 
         $this->assertSame(
