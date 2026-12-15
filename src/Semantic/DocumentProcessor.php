@@ -47,6 +47,8 @@ class DocumentProcessor
 
     public const DEFAULT_BATCH_SIZE = 100;
 
+    private const MAX_FLOAT32 = 3.4028234663852886e+38;
+
     public function __construct(
         protected Properties $properties,
         protected SearchEngineType $engine = SearchEngineType::Elasticsearch,
@@ -366,6 +368,7 @@ class DocumentProcessor
                     'name' => $workItems[$i]['vector_name'],
                     'text' => $workItems[$i]['text'],
                     'dims' => $workItems[$i]['dims'],
+                    'modality' => $workItems[$i]['is_image'] ? 'image' : 'text',
                     'vector' => [],
                 ], $chunk);
 
@@ -801,12 +804,22 @@ class DocumentProcessor
                 $boostValue = reset($boostValue);
             }
 
-            if (! is_numeric($boostValue) || $boostValue <= 0) {
-                throw new Exception(sprintf("Boost field '%s' must be a positive number. Got: %s", $boostedByField, $boostValue));
+            $numericBoost = is_scalar($boostValue) && is_numeric($boostValue) ? (float) $boostValue : null;
+
+            if ($numericBoost === null || ! is_finite($numericBoost) || $numericBoost <= 0.0 || $numericBoost > self::MAX_FLOAT32) {
+                $got = match (true) {
+                    is_bool($boostValue) => $boostValue ? 'true' : 'false',
+                    is_float($boostValue) && is_nan($boostValue) => 'NAN',
+                    is_float($boostValue) && is_infinite($boostValue) => $boostValue > 0 ? 'INF' : '-INF',
+                    is_scalar($boostValue) => (string) $boostValue,
+                    default => get_debug_type($boostValue),
+                };
+
+                throw new Exception(sprintf("Boost field '%s' must be a positive number within finite float32 range. Got: %s", $boostedByField, $got));
             }
 
             // Preserve direction when the boost is below the normal float32 range.
-            if ($vector->autoNormalizeVector() && $boostValue < 2 ** -126) {
+            if ($vector->autoNormalizeVector() && $numericBoost < 2 ** -126) {
                 continue;
             }
 
@@ -827,15 +840,32 @@ class DocumentProcessor
             if (isset($currentVector[0]['vector'])) {
                 // ScriptScore format: array of objects with 'vector' field
                 foreach ($currentVector as $index => $item) {
-                    $formattedVectors[$name][$index]['vector'] = VectorMath::scale($item['vector'], (float) $boostValue);
+                    $formattedVectors[$name][$index]['vector'] = $this->scaleBoostVector($item['vector'], $numericBoost, $boostedByField);
                 }
             } else {
                 // Regular format: flat array of numbers
-                $formattedVectors[$name] = VectorMath::scale($currentVector, (float) $boostValue);
+                $formattedVectors[$name] = $this->scaleBoostVector($currentVector, $numericBoost, $boostedByField);
             }
         }
 
         return $formattedVectors;
+    }
+
+    private function scaleBoostVector(array $vector, float $factor, string $boostedByField): array
+    {
+        $scaled = VectorMath::scale($vector, $factor);
+
+        foreach ($scaled as $coordinate) {
+            if (! is_finite($coordinate) || abs($coordinate) > self::MAX_FLOAT32) {
+                throw new Exception(sprintf(
+                    "Boost field '%s' must be a positive number within finite float32 range. Got: %s",
+                    $boostedByField,
+                    (string) $factor
+                ));
+            }
+        }
+
+        return $scaled;
     }
 
     protected function validateBoostField(string $fieldPath, string $boostField): void

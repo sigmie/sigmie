@@ -63,7 +63,7 @@ class CohereEmbeddingsApi implements EmbeddingsApi
 
         foreach (batch_slots($payload, null, $this->maxBatchSize()) as $group) {
             $dimensions = $group['dims'];
-            $response = $this->client->post('/v2/embed', [
+            $response = $this->client->post($this->embedEndpoint(), [
                 RequestOptions::JSON => $this->requestBody($group['texts'], $dimensions),
             ]);
 

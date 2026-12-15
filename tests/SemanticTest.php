@@ -39,6 +39,7 @@ use Sigmie\Semantic\DocumentProcessor;
 use Sigmie\Semantic\Providers\Noop;
 use Sigmie\Semantic\Reranker;
 use Sigmie\Testing\TestCase;
+use stdClass;
 
 class SemanticTest extends TestCase
 {
@@ -74,6 +75,38 @@ class SemanticTest extends TestCase
         $doc = $processor->populateEmbeddings(new Document(['items' => [['0' => 2, 'title' => 'guide']]]));
 
         $this->assertSame([2.0, 4.0, 6.0], $this->firstVector($doc['_embeddings']));
+    }
+
+    public function test_boost_scaling_rejects_non_finite_float32_overflow_and_non_scalar_values(): void
+    {
+        $props = new NewProperties;
+        $props->number('weight')->float();
+        $props->text('title')->semantic(api: 'e', dimensions: 3)->normalizeVector(false)->boostedBy('weight');
+
+        $processor = (new DocumentProcessor($props->get()))->apis(['e' => $this->recordingEmbeddings()]);
+
+        foreach ([
+            'INF' => [INF, 'INF'],
+            '-INF' => [-INF, '-INF'],
+            'NAN' => [NAN, 'NAN'],
+            'float32 overflow' => [1.0e39, '1.0E+39'],
+            'scaled float32 overflow' => [3.0e38, '3.0E+38'],
+            'array' => [[1.0, 2.0], 'array'],
+            'nested single array' => [[[2.0]], 'array'],
+            'object' => [new stdClass, 'stdClass'],
+            'bool true' => [true, 'true'],
+            'bool false' => [false, 'false'],
+            'zero' => [0.0, '0'],
+            'negative' => [-2.5, '-2.5'],
+        ] as $label => [$badBoost, $expectedGot]) {
+            try {
+                $processor->populateEmbeddings(new Document(['title' => 'guide', 'weight' => $badBoost]));
+                $this->fail('Expected boost validation to reject: '.$label);
+            } catch (Exception $e) {
+                $this->assertStringContainsString('must be a positive number', $e->getMessage(), $label);
+                $this->assertStringContainsString('Got: '.$expectedGot, $e->getMessage(), $label);
+            }
+        }
     }
 
     public function test_unnamed_vector_mapping_uses_the_supplied_default_pool(): void
@@ -278,6 +311,7 @@ class SemanticTest extends TestCase
             'test_unusable_vector_only_query_matches_nothing',
             'test_unnamed_vector_mapping_uses_the_supplied_default_pool',
             'test_numeric_boost_field_uses_the_value_inside_the_record',
+            'test_boost_scaling_rejects_non_finite_float32_overflow_and_non_scalar_values',
             'test_object_patch_clears_a_nested_combo_embedding',
             'test_relative_semantic_fields_resolve_on_named_properties',
             'clip_receives_each_gallery_image_at_accuracy_one',

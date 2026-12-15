@@ -7,6 +7,7 @@ namespace Sigmie\Semantic;
 use Sigmie\Base\Http\Responses\Search;
 use Sigmie\Document\Hit;
 use Sigmie\Mappings\Properties;
+use Sigmie\Mappings\Types\Image;
 use Sigmie\Mappings\Types\Text;
 use Sigmie\Semantic\Contracts\AIProvider;
 use Sigmie\Shared\Collection;
@@ -34,7 +35,10 @@ class Reranker
             return $res;
         }
 
-        $semanticProps = $this->properties->nestedSemanticFields()->map(fn (Text $field): string => $field->name())->toArray();
+        $semanticProps = $this->properties->nestedSemanticFields()
+            ->filter(fn (Text $field): bool => ! $field instanceof Image)
+            ->map(fn (Text $field): string => $field->name())
+            ->toArray();
 
         $documents = (new Collection($hits))->map(function (Hit $hit) use ($semanticProps): string {
 
@@ -46,7 +50,6 @@ class Reranker
                 $text = count($values) === 1 ? $values[0] : $values;
 
                 if (is_array($text)) {
-                    // Remove description part if it exists
                     $res = '';
                     foreach ((new Collection($text))->flatten() as $item) {
                         if ($item === null) {
@@ -54,33 +57,8 @@ class Reranker
                         }
 
                         $item = is_bool($item) ? ($item ? 'true' : 'false') : (string) $item;
-
-                        // Parse the item to extract structured information
-                        $title = '';
-                        $company = '';
-                        $yearFrom = '';
-                        $yearTo = '';
-                        $branchesString = '';
-                        $description = '';
-
-                        // Check if the item follows the expected format
-                        if (preg_match('/^(.+) at (.+) from (.+) to (.+?)(?: in (.+))?: (.+)$/', $item, $matches)) {
-                            $title = $matches[1] ?? '';
-                            $company = $matches[2] ?? '';
-                            $yearFrom = $matches[3] ?? '';
-                            $yearTo = $matches[4] ?? '';
-                            $branchesString = empty($matches[5]) ? '' : ' in '.$matches[5];
-                            $description = $matches[6] ?? '';
-
-                            // $text = "$title at $company from $yearFrom to $yearTo$branchesString: $description";
-                            $res .= sprintf('%s at %s from %s to %s: %s | ', $title, $company, $yearFrom, $yearTo, $description); // 29 / 60
-                            // $res .= "$title at $company from $yearFrom to $yearTo | "; // 24 / 60
-                        } else {
-                            $res .= $item.' | ';
-                        }
+                        $res .= $item.' | ';
                     }
-
-                    // $text = implode(' | ', $text); // 16 / 60
 
                     $text = $res;
                 }

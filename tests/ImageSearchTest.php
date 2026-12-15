@@ -159,15 +159,18 @@ class ImageSearchTest extends TestCase
 
         $this->sigmie->newIndex($indexName)->properties($props)->create();
 
+        $redCarUri = ImageHelper::dataUriFromTrustedPath($redCarPath);
+        $blueShipUri = ImageHelper::dataUriFromTrustedPath($blueShipPath);
+
         $this->sigmie->collect($indexName, refresh: true)
             ->properties($props)
             ->merge([
-                new Document(['title' => 'Local red car', 'image' => $redCarPath], _id: 'red-car'),
-                new Document(['title' => 'Local blue ship', 'image' => $blueShipPath], _id: 'blue-ship'),
+                new Document(['title' => 'Local red car', 'image' => $redCarUri], _id: 'red-car'),
+                new Document(['title' => 'Local blue ship', 'image' => $blueShipUri], _id: 'blue-ship'),
             ]);
 
-        $this->clipApi->assertImageSourceWasEmbedded($redCarPath);
-        $this->clipApi->assertImageSourceWasEmbedded($blueShipPath);
+        $this->clipApi->assertImageSourceWasEmbedded($redCarUri);
+        $this->clipApi->assertImageSourceWasEmbedded($blueShipUri);
 
         $hits = $this->sigmie->newSearch($indexName)
             ->properties($props)
@@ -192,7 +195,7 @@ class ImageSearchTest extends TestCase
         $imagePath = $this->createLocalImage('large-data-image', [20, 180, 40], 640, 320);
         $tallImagePath = $this->createLocalImage('tall-data-image', [40, 80, 200], 120, 360);
 
-        $processedBase64 = ImageHelper::processImageForEmbedding($imagePath, 64);
+        $processedBase64 = ImageHelper::processTrustedPathForEmbedding($imagePath, 64);
         $processedContent = base64_decode($processedBase64, true);
 
         $this->assertNotFalse($processedContent);
@@ -204,7 +207,7 @@ class ImageSearchTest extends TestCase
 
         $processedFromDataUrl = ImageHelper::processImageForEmbedding('data:image/jpeg;base64,'.$processedBase64, 1024);
         $processedFromPureBase64 = ImageHelper::processImageForEmbedding($processedBase64, 1024);
-        $processedTallBase64 = ImageHelper::processImageForEmbedding($tallImagePath, 64);
+        $processedTallBase64 = ImageHelper::processTrustedPathForEmbedding($tallImagePath, 64);
         $processedTallImage = imagecreatefromstring(base64_decode($processedTallBase64, true) ?: '') ?: throw new Exception('Processed tall image could not be decoded');
         $processedUrlBase64 = ImageHelper::processImageForEmbedding('https://github.com/sigmie/test-images/raw/refs/heads/main/basket-ball.jpeg', 64);
 
@@ -1041,7 +1044,7 @@ class ImageSearchTest extends TestCase
             'invalid source' => [
                 'fetchImageContent',
                 'not-a-url-base64-or-file',
-                'Invalid image source: not-a-url-base64-or-file. Must be a URL, base64 string, or file path.',
+                'Invalid image source: not-a-url-base64-or-file. Must be an HTTP(S) URL or base64 string.',
             ],
             'invalid content' => [
                 'resizeImage',
@@ -1056,7 +1059,7 @@ class ImageSearchTest extends TestCase
             'invalid url' => [
                 'fetchFromUrl',
                 __FILE__,
-                'URL does not point to a valid image: '.__FILE__,
+                'Failed to fetch image from URL: '.__FILE__,
             ],
             'missing file' => [
                 'fetchFromFile',

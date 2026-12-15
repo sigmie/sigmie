@@ -44,6 +44,7 @@ use Sigmie\Base\ElasticsearchException;
 use Sigmie\Classification\NewClassification;
 use Sigmie\Document\Document;
 use Sigmie\Enums\CohereInputType;
+use Sigmie\Helpers\ImageHelper;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Search\VectorPool;
 use Sigmie\Testing\FakeEmbeddingsApi;
@@ -221,12 +222,24 @@ class AiApisTest extends TestCase
 
         try {
             file_put_contents($path, base64_decode($png));
+
+            // Raw local paths are never read off disk automatically.
             $api->embed($path, 512);
             $api->promiseEmbed($path, 512)->wait();
             $api->batchEmbed([['text' => $path]]);
 
-            $uri = 'data:image/png;base64,'.$png;
-            $this->assertSame([$uri, $uri, [$uri]], array_column($requests, 'input'));
+            $this->assertSame([$path, $path, [$path]], array_column($requests, 'input'));
+            $this->assertSame(['text', 'text', 'text'], array_column($requests, 'modality'));
+
+            // Trusted local files loaded explicitly via ImageHelper::dataUriFromTrustedPath() embed as images.
+            $requests = [];
+            $uri = ImageHelper::dataUriFromTrustedPath($path);
+            $api->embedImage($uri, 512);
+            $api->promiseEmbedImage($uri, 512)->wait();
+            $api->batchEmbed([['text' => $uri, 'modality' => 'image']]);
+
+            $expectedUri = 'data:image/png;base64,'.$png;
+            $this->assertSame([$expectedUri, $expectedUri, [$expectedUri]], array_column($requests, 'input'));
             $this->assertSame(['image', 'image', 'image'], array_column($requests, 'modality'));
         } finally {
             unlink($path);
@@ -299,6 +312,9 @@ class AiApisTest extends TestCase
             'test_jina_reports_executor_failures_on_successful_http_responses',
             'test_provider_rerank_batches_preserve_global_document_indices',
             'test_voyage_rerank_batches_count_the_query_for_each_document',
+            'test_negative_rerank_top_k_skips_the_provider',
+            'test_cohere_v1_batch_embed_uses_v1_endpoint',
+            'test_legacy_embedding_providers_configure_http_timeout',
             'self_hosted_adapters_preserve_the_base_url_path',
             'a_settled_callback_adopts_the_next_embedding_promise',
             'a_settled_callback_error_rejects_the_child_promise',
@@ -1538,19 +1554,34 @@ class AiApisTest extends TestCase
     {
         $api = new JinaClipApi;
         $requests = [];
-        $this->mockAdapterResponses($api, $requests, array_map(static fn (): Response => new Response(200, [], '{"data":[{"embedding":[1]}]}'), range(1, 3)));
+        $this->mockAdapterResponses($api, $requests, array_map(static fn (): Response => new Response(200, [], '{"data":[{"embedding":[1]}]}'), range(1, 6)));
         $gif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
         $path = tempnam(sys_get_temp_dir(), 'sigmie-jina-');
         try {
             file_put_contents($path, base64_decode($gif));
+
+            // Raw local paths are never read from disk automatically.
             $api->embed($path, 512);
             $api->promiseEmbed($path, 512)->wait();
             $api->batchEmbed([['text' => $path]]);
+
+            // Explicitly loaded trusted paths send canonical data URIs.
+            $uri = ImageHelper::dataUriFromTrustedPath($path);
+            $api->embedImage($uri, 512);
+            $api->promiseEmbedImage($uri, 512)->wait();
+            $api->batchEmbed([['text' => $uri, 'modality' => 'image']]);
         } finally {
             unlink($path);
         }
 
-        $this->assertSame(array_fill(0, 3, [['blob' => $gif]]), array_column($requests, 'data'));
+        $this->assertSame([
+            [['text' => $path]],
+            [['text' => $path]],
+            [['text' => $path]],
+            [['uri' => 'data:image/gif;base64,'.$gif]],
+            [['uri' => 'data:image/gif;base64,'.$gif]],
+            [['uri' => 'data:image/gif;base64,'.$gif]],
+        ], array_column($requests, 'data'));
     }
 
     public static function rerankAdapters(): array
@@ -1838,9 +1869,49 @@ class AiApisTest extends TestCase
     public static function rerankAdapterLimits(): array
     {
         return [
+            'Cohere' => [new CohereRerankApi('test'), 'results', 1000],
             'Voyage' => [new VoyageRerankApi('test'), 'data', 1000],
             'Infinity' => [new InfinityRerankApi, 'results', 2048],
         ];
+    }
+
+    /** @dataProvider rerankAdapters */
+    public function test_negative_rerank_top_k_skips_the_provider(RerankApi $api): void
+    {
+        $requests = [];
+        $this->mockAdapterResponses($api, $requests, []);
+
+        $this->assertSame([], $api->rerank(['book', 'guide'], 'book', -1));
+        $this->assertSame([], $api->rerank(['book', 'guide'], 'book', -50));
+        $this->assertSame([], $requests);
+    }
+
+    public function test_cohere_v1_batch_embed_uses_v1_endpoint(): void
+    {
+        $api = new CohereEmbeddingsApi('test', CohereInputType::SearchDocument, 'embed-english-v3.0');
+        $requests = [];
+        $this->mockAdapterResponses($api, $requests, [
+            new Response(200, [], '{"embeddings":{"float":[[0.1,0.2]]}}'),
+            new Response(200, [], '{"embeddings":{"float":[[0.1,0.2],[0.3,0.4]]}}'),
+        ]);
+
+        $api->embed('book', 2);
+        $batch = $api->batchEmbed([
+            ['text' => 'first', 'dims' => 2],
+            ['text' => 'second', 'dims' => 2],
+        ]);
+
+        $this->assertSame(['/v1/embed', '/v1/embed'], array_column($requests, 'path'));
+        $this->assertSame([[0.1, 0.2], [0.3, 0.4]], array_column($batch, 'vector'));
+    }
+
+    public function test_legacy_embedding_providers_configure_http_timeout(): void
+    {
+        foreach ([new OpenAIProvider('test'), new VoyageProvider('test')] as $provider) {
+            $client = (new ReflectionProperty($provider, 'client'))->getValue($provider);
+
+            $this->assertSame(60, $client->getConfig('timeout'));
+        }
     }
 
     /** @dataProvider rerankAdapterLimits */

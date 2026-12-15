@@ -28,7 +28,8 @@ class FakeClipApi extends FakeEmbeddingsApi
     {
         $imagesBefore = count($this->imageEmbedCalls);
         foreach ($payload as $item) {
-            $this->recordInput((string) ($item['text'] ?? ''), batch_dimensions($item, null) ?? $this->defaultDimensions());
+            $modality = is_array($item) && is_string($item['modality'] ?? null) ? $item['modality'] : null;
+            $this->recordInput((string) ($item['text'] ?? ''), batch_dimensions($item, null) ?? $this->defaultDimensions(), $modality);
         }
 
         $images = count($this->imageEmbedCalls) - $imagesBefore;
@@ -42,9 +43,15 @@ class FakeClipApi extends FakeEmbeddingsApi
         return parent::batchEmbed($payload);
     }
 
-    private function recordInput(string $text, int $dimensions): void
+    private function recordInput(string $text, int $dimensions, ?string $modality = null): void
     {
-        if ($this->isImageSource($text)) {
+        $isImage = match ($modality) {
+            'image' => true,
+            'text' => false,
+            default => $this->isImageSource($text),
+        };
+
+        if ($isImage) {
             $this->imageEmbedCalls[] = ['source' => $text, 'dimensions' => $dimensions];
 
             return;
@@ -164,10 +171,6 @@ class FakeClipApi extends FakeEmbeddingsApi
 
     protected function embeddingText(string $source): string
     {
-        if (ImageHelper::isFilePath($source)) {
-            $source = ImageHelper::toBase64(ImageHelper::fetchImageContent($source));
-        }
-
         if (! $this->isImageSource($source)) {
             return $source;
         }
@@ -193,18 +196,10 @@ class FakeClipApi extends FakeEmbeddingsApi
     }
 
     /**
-     * Check if a string is likely an image source
+     * Check if a string is likely an image source (HTTP(S) URL or base64 image).
      */
     protected function isImageSource(string $text): bool
     {
-        if (ImageHelper::isUrl($text)) {
-            return true;
-        }
-
-        if (ImageHelper::isBase64($text)) {
-            return true;
-        }
-
-        return ImageHelper::isFilePath($text);
+        return ImageHelper::isUrl($text) || ImageHelper::isBase64($text);
     }
 }

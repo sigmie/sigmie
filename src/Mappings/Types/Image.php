@@ -10,7 +10,7 @@ class Image extends Text
 {
     public function configure(): void
     {
-        // Images are stored as text (URL, base64, or file path)
+        // Images are stored as text (HTTP(S) URL or base64)
         $this->unstructuredText();
     }
 
@@ -35,7 +35,7 @@ class Image extends Text
                 }
 
                 if ($this->isSemantic() && ! $this->isValidImageSource($imageSource)) {
-                    return [false, sprintf('The field %s contains an invalid image source: %s. Must be a URL, base64 string, or existing file path.', $key, $imageSource)];
+                    return [false, sprintf('The field %s contains an invalid image source: %s. Must be an HTTP(S) URL or base64 string.', $key, $imageSource)];
                 }
             }
 
@@ -43,32 +43,23 @@ class Image extends Text
         }
 
         if (! is_string($value)) {
-            return [false, sprintf('The field %s mapped as image must be a string (URL, base64, or file path)', $key)];
+            return [false, sprintf('The field %s mapped as image must be a string (HTTP(S) URL or base64)', $key)];
         }
 
         // Validate it's a valid image source when semantic is enabled
         if ($this->isSemantic() && ! $this->isValidImageSource($value)) {
-            return [false, sprintf('The field %s contains an invalid image source: %s. Must be a URL, base64 string, or existing file path.', $key, $value)];
+            return [false, sprintf('The field %s contains an invalid image source: %s. Must be an HTTP(S) URL or base64 string.', $key, $value)];
         }
 
         return [true, ''];
     }
 
     /**
-     * Check if a string is a valid image source
+     * Check if a string is a valid image source (HTTP(S) URL or base64 image).
      */
     protected function isValidImageSource(string $value): bool
     {
-        // Use the ImageHelper to validate
-        if (ImageHelper::isUrl($value)) {
-            return true;
-        }
-
-        if (ImageHelper::isBase64($value)) {
-            return true;
-        }
-
-        return ImageHelper::isFilePath($value);
+        return ImageHelper::isUrl($value) || ImageHelper::isBase64($value);
     }
 
     /**

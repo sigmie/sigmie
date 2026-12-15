@@ -386,7 +386,7 @@ namespace Sigmie\Functions {
         ?Closure $tokenCost = null,
         int $maxTokens = PHP_INT_MAX,
     ): array {
-        if ($documents === [] || $topK === 0) {
+        if ($documents === [] || ($topK !== null && $topK <= 0)) {
             return [];
         }
 

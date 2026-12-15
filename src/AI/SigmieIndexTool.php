@@ -123,9 +123,14 @@ class SigmieIndexTool implements Tool
                 $request->integer('per_page', 10),
             );
 
+        if ($this->index->exceptFromTools() !== []) {
+            $search->fields($this->publicSearchFields());
+        }
+
         $this->applyBaseFilters($search);
 
         foreach ($this->matchRequests($request['matches'] ?? null) as [$path, $size]) {
+            $this->refusePrivateFields($path);
             $search->innerHits($path, $size);
         }
 
@@ -194,6 +199,19 @@ class SigmieIndexTool implements Tool
 
             return [$parts[1], $size];
         }, $tokens);
+    }
+
+    /**
+     * All mapped index fields except those withheld by exceptFromTools() (and their descendants).
+     *
+     * @return list<string>
+     */
+    protected function publicSearchFields(): array
+    {
+        return array_values(array_filter(
+            $this->index->properties()->get()->fieldNames(),
+            fn (string $field): bool => ! $this->isPrivateField($field),
+        ));
     }
 
     /**
