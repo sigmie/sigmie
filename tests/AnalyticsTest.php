@@ -31,6 +31,7 @@ use Sigmie\Mappings\Field;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Mappings\Types\Date;
 use Sigmie\Mappings\Types\Keyword;
+use Sigmie\Query\Aggregations\Bucket\Histogram;
 use Sigmie\Query\Aggregations\Enums\CalendarInterval;
 use Sigmie\Query\NewQuery;
 use Sigmie\Query\Queries\Term\Range;
@@ -3913,7 +3914,137 @@ class AnalyticsTest extends TestCase
             'a_multi_breakdown_key_uses_the_caller_field_names',
             'a_percentile_named_zero_stays_in_the_json',
             'test_grouped_metrics_sends_an_explicit_zero_minimum',
+            'test_retention_keeps_period_zero_when_cohort_and_activity_use_different_timezones',
+            'test_histogram_dense_handles_large_keys_without_integer_overflow',
+            'test_table_sort_validates_empty_and_invalid_directions_for_unmapped_fields',
+            'test_timezone_invalidates_the_compiled_search_without_a_named_period',
         ], true);
+    }
+
+    public function test_retention_keeps_period_zero_when_cohort_and_activity_use_different_timezones(): void
+    {
+        $props = new NewProperties;
+        $props->date('signup_date');
+        $props->datetime('activity_at');
+        $props->keyword('user_id');
+
+        $tokyo = (new Analytics(new NewQuery($this->disconnectedConnection(), 'events'), $props, 'activity_at'))
+            ->timezone('Asia/Tokyo')
+            ->from(new DateTimeImmutable('2026-01-10T00:00:00+09:00'))
+            ->to(new DateTimeImmutable('2026-01-12T00:00:00+09:00'))
+            ->retention('r', 'signup_date', 'user_id', CalendarInterval::Day);
+
+        // Cohort 2026-01-10 is UTC midnight (1768003200000); Tokyo 2026-01-10 is 2026-01-09T15:00:00Z (1767970800000).
+        $tokyoResult = $tokyo->formatResponse([
+            'aggregations' => [
+                'r' => [
+                    'cohorts' => [
+                        'buckets' => [[
+                            'key' => 1768003200000,
+                            'key_as_string' => '2026-01-10',
+                            'size' => ['value' => 5],
+                            'periods' => [
+                                'buckets' => [
+                                    ['key' => 1767884400000, 'key_as_string' => '2026-01-09T00:00:00.000+09:00', 'users' => ['value' => 1]],
+                                    ['key' => 1767970800000, 'key_as_string' => '2026-01-10T00:00:00.000+09:00', 'users' => ['value' => 5]],
+                                    ['key' => 1768057200000, 'key_as_string' => '2026-01-11T00:00:00.000+09:00', 'users' => ['value' => 3]],
+                                ],
+                            ],
+                        ]],
+                    ],
+                ],
+            ],
+        ]);
+
+        $this->assertSame(
+            ['2026-01-10T00:00:00.000+09:00', '2026-01-11T00:00:00.000+09:00'],
+            array_column($tokyoResult['r']['cohorts'][0]['periods'], 'label')
+        );
+        $this->assertSame([5, 3], array_column($tokyoResult['r']['cohorts'][0]['periods'], 'value'));
+
+        // Symmetric case: DateTime cohort in America/New_York (-05:00) vs calendar-day Date activity (UTC).
+        $ny = (new Analytics(new NewQuery($this->disconnectedConnection(), 'events'), $props, 'signup_date'))
+            ->timezone('America/New_York')
+            ->from(new DateTimeImmutable('2026-01-10T00:00:00-05:00'))
+            ->to(new DateTimeImmutable('2026-01-12T00:00:00-05:00'))
+            ->retention('r', 'activity_at', 'user_id', CalendarInterval::Day);
+
+        $nyResult = $ny->formatResponse([
+            'aggregations' => [
+                'r' => [
+                    'cohorts' => [
+                        'buckets' => [[
+                            'key' => 1768021200000, // 2026-01-10T05:00:00Z
+                            'key_as_string' => '2026-01-10T00:00:00.000-05:00',
+                            'size' => ['value' => 4],
+                            'periods' => [
+                                'buckets' => [
+                                    ['key' => 1767916800000, 'key_as_string' => '2026-01-09', 'users' => ['value' => 1]],
+                                    ['key' => 1768003200000, 'key_as_string' => '2026-01-10', 'users' => ['value' => 4]],
+                                    ['key' => 1768089600000, 'key_as_string' => '2026-01-11', 'users' => ['value' => 2]],
+                                ],
+                            ],
+                        ]],
+                    ],
+                ],
+            ],
+        ]);
+
+        $this->assertSame(['2026-01-10', '2026-01-11'], array_column($nyResult['r']['cohorts'][0]['periods'], 'label'));
+        $this->assertSame([4, 2], array_column($nyResult['r']['cohorts'][0]['periods'], 'value'));
+    }
+
+    public function test_histogram_dense_handles_large_keys_without_integer_overflow(): void
+    {
+        $origin = 1e19; // > PHP_INT_MAX; ULP at 1e19 is 2048
+        $interval = 1;
+        $dense = iterator_to_array(Histogram::dense([
+            ['key' => $origin, 'doc_count' => 1],
+            ['key' => $origin + 4096.0, 'doc_count' => 2],
+        ], $interval));
+
+        $this->assertCount(4097, $dense);
+        $this->assertSame($origin, $dense[0][0]);
+        $this->assertNull($dense[1][1]);
+        $this->assertSame(2, $dense[4096][1]['doc_count']);
+    }
+
+    public function test_table_sort_validates_empty_and_invalid_directions_for_unmapped_fields(): void
+    {
+        $props = new NewProperties;
+        $props->date('created_at');
+        $analytics = fn (): Analytics => (new Analytics(new NewQuery($this->disconnectedConnection(), 'orders'), $props, 'created_at'))
+            ->from(new DateTimeImmutable('2026-01-01T00:00:00Z'))
+            ->to(new DateTimeImmutable('2026-01-02T00:00:00Z'));
+
+        $emptySort = $analytics()->table('rows', sort: '   ')->toMultiSearch()[1]['aggs']['rows']['aggs']['hits']['top_hits'];
+        $this->assertArrayNotHasKey('sort', $emptySort);
+
+        foreach (['unmapped:bogus', ':asc'] as $invalid) {
+            try {
+                $analytics()->table('rows', sort: $invalid);
+                $this->fail('Expected InvalidArgumentException for '.$invalid);
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function test_timezone_invalidates_the_compiled_search_without_a_named_period(): void
+    {
+        $props = new NewProperties;
+        $props->date('created_at');
+
+        $analytics = (new Analytics(new NewQuery($this->disconnectedConnection(), 'orders'), $props, 'created_at'))
+            ->from(new DateTimeImmutable('2026-01-01T00:00:00Z'))
+            ->to(new DateTimeImmutable('2026-01-02T00:00:00Z'))
+            ->kpi('total', Metric::Count);
+
+        $first = $analytics->toSearch();
+        $analytics->timezone('Asia/Tokyo');
+        $second = $analytics->toSearch();
+
+        $this->assertNotSame($first, $second);
     }
 
     private function disconnectedConnection(): ElasticsearchConnection

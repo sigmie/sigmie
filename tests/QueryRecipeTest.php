@@ -131,6 +131,7 @@ class QueryRecipeTest extends TestCase
         $props->text('description');
         $props->nested('items', function (NewProperties $items): void {
             $items->keyword('sku');
+            $items->nested('tags', fn (NewProperties $tags): Keyword => $tags->keyword('name'));
         });
         $index = $this->eventsIndex($props);
         $grouped = fn (string $field): QueryRecipe => QueryRecipe::fromArray($this->definition('events', [
@@ -138,8 +139,61 @@ class QueryRecipeTest extends TestCase
         ]));
 
         $this->assertInstanceOf(QueryRecipe::class, $grouped('city')->validateAgainst($index));
+        $this->assertInstanceOf(QueryRecipe::class, $grouped('items.sku')->validateAgainst($index));
         $this->assertInvalid(fn (): QueryRecipe => $grouped('description')->validateAgainst($index), 'group_by field [description] has incompatible type');
-        $this->assertInvalid(fn (): QueryRecipe => $grouped('items.sku')->validateAgainst($index), '[items.sku] must be outside nested documents');
+        $this->assertInvalid(fn (): QueryRecipe => $grouped('items.tags.name')->validateAgainst($index), '[items.tags.name] is in nested documents inside other nested documents');
+    }
+
+    public function test_nested_fields_follow_one_level_scope_rules_including_grouped_metrics(): void
+    {
+        $props = new NewProperties;
+        $props->date('created_at');
+        $props->keyword('plan');
+        $props->nested('tickets', function (NewProperties $tickets): void {
+            $tickets->keyword('category');
+            $tickets->keyword('agent');
+            $tickets->number('hours');
+            $tickets->date('opened_at');
+            $tickets->nested('replies', function (NewProperties $replies): void {
+                $replies->number('minutes');
+            });
+        });
+        $props->nested('subscriptions', fn (NewProperties $subscriptions): Keyword => $subscriptions->keyword('product'));
+
+        $index = $this->eventsIndex($props);
+
+        // 1-level nested fields are allowed on widgets and grouped_metrics.
+        $validGrouped = QueryRecipe::fromArray($this->definition('events', [
+            'widget' => 'grouped_metrics',
+            'date_field' => 'created_at',
+            'group_by' => 'tickets.category',
+            'metrics' => [['key' => 'hours', 'metric' => 'sum', 'field' => 'tickets.hours']],
+        ]));
+        $this->assertSame($validGrouped, $validGrouped->validateAgainst($index));
+
+        // 2-level nested field inside grouped_metrics metrics.*.field is rejected.
+        $deepGrouped = QueryRecipe::fromArray($this->definition('events', [
+            'widget' => 'grouped_metrics',
+            'date_field' => 'created_at',
+            'group_by' => 'plan',
+            'metrics' => [['key' => 'minutes', 'metric' => 'sum', 'field' => 'tickets.replies.minutes']],
+        ]));
+        $this->assertInvalid(
+            fn (): QueryRecipe => $deepGrouped->validateAgainst($index),
+            '[tickets.replies.minutes] is in nested documents inside other nested documents',
+        );
+
+        // Cross-scope multi_breakdown, union_breakdown, and rejoining grouped_trend/heatmap/retention are rejected.
+        foreach ([
+            [['widget' => 'multi_breakdown', 'date_field' => 'created_at', 'group_by_fields' => 'plan,tickets.category', 'metric' => 'count'], 'must be in the same documents'],
+            [['widget' => 'union_breakdown', 'date_field' => 'created_at', 'group_by_fields' => 'tickets.category,subscriptions.product', 'metric' => 'count'], 'must be in the same documents'],
+            [['widget' => 'grouped_trend', 'date_field' => 'created_at', 'group_by' => 'tickets.category', 'metric' => 'sum', 'field' => 'tickets.hours'], 'cannot rejoin the nested items'],
+            [['widget' => 'heatmap', 'date_field' => 'created_at', 'row_field' => 'tickets.category', 'col_field' => 'plan', 'metric' => 'sum', 'field' => 'tickets.hours'], 'cannot rejoin the nested items'],
+            [['widget' => 'retention', 'date_field' => 'created_at', 'cohort_field' => 'tickets.opened_at', 'id_field' => 'tickets.agent'], 'cannot rejoin the nested items'],
+        ] as [$template, $message]) {
+            $recipe = QueryRecipe::fromArray($this->definition('events', $template));
+            $this->assertInvalid(fn (): QueryRecipe => $recipe->validateAgainst($index), $message);
+        }
     }
 
     public function test_a_boolean_field_accepts_an_equality_filter_template(): void
@@ -1370,6 +1424,8 @@ class QueryRecipeTest extends TestCase
             'test_histogram_count_recipes_accept_non_numeric_metric_fields',
             'test_percentile_recipes_accept_date_fields',
             'test_bound_keyword_filters_preserve_literal_padding',
+            'test_grouping_needs_a_field_elasticsearch_can_aggregate',
+            'test_nested_fields_follow_one_level_scope_rules_including_grouped_metrics',
         ], true);
     }
 

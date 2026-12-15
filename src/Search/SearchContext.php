@@ -21,6 +21,7 @@ class SearchContext
         public InnerHits $innerHits = new InnerHits,
         public ?string $collapseField = null,
         public ?array $highlightTags = null,
+        public ?array $highlightEscapeTags = null,
     ) {}
 
     public function __clone(): void

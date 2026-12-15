@@ -232,12 +232,87 @@ class FilterParserTest extends TestCase
         $properties->keyword('label');
 
         $parser = new FilterParser($properties, throwOnError: false);
-        $parser->parse('label:"O\'Brien" AND nope:"it\'s"');
+        $parser->parse('label:"O\'Brien" AND "it\'s"');
 
-        $this->assertContains("Filter string 'nope:\"it's\"' couldn't be parsed.", array_column($parser->errors(), 'message'));
+        $this->assertContains("Filter string '\"it's\"' couldn't be parsed.", array_column($parser->errors(), 'message'));
 
         $this->expectExceptionMessage("unbalanced delimiters in 'label:\"it's\" AND (label:a'");
         (new FilterParser($properties))->parse('label:"it\'s" AND (label:a');
+    }
+
+    /** @withoutCluster */
+    public function test_nested_facet_filters_preserve_errors_from_earlier_scopes(): void
+    {
+        $properties = new NewProperties;
+        $properties->nested('items', function (NewProperties $items): void {
+            $items->keyword('color');
+        });
+
+        $parser = new FilterParser($properties->get(), throwOnError: false);
+        $parser->nestedFacetFilters($properties->get()->get('items.color'), 'missing:1 AND items.color:red', 'items');
+
+        $this->assertSame([
+            [
+                'message' => 'Field missing does not exist.',
+                'field' => 'missing',
+            ],
+        ], $parser->errors());
+    }
+
+    /** @withoutCluster */
+    public function test_facet_filter_returns_match_all_when_any_or_branch_is_unconstrained(): void
+    {
+        $properties = new NewProperties;
+        $properties->keyword('color');
+        $properties->keyword('size');
+        $properties->keyword('brand');
+
+        $resolved = $properties->get();
+        $parser = new FilterParser($resolved);
+
+        $or = $parser->facetFilter($resolved->get('color'), "color:'red' OR size:'M'")->toRaw();
+        $this->assertArrayHasKey('match_all', $or['bool']['must'][0]);
+        $this->assertArrayNotHasKey('should', $or['bool']);
+
+        $grouped = $parser->facetFilter($resolved->get('color'), "(color:'red' OR size:'M') AND brand:'nike'")->toRaw();
+        $this->assertArrayHasKey('match_all', $grouped['bool']['must'][0]);
+        $this->assertSame('nike', $grouped['bool']['must'][1]['term']['brand']['value']);
+
+        $constrained = $parser->facetFilter($resolved->get('color'), "color:'red' AND brand:'nike' OR size:'M'")->toRaw();
+        $this->assertCount(2, $constrained['bool']['should']);
+    }
+
+    /** @withoutCluster */
+    public function test_not_followed_by_comparison_or_dot_is_a_field_name(): void
+    {
+        $properties = new NewProperties;
+        $properties->number('not');
+
+        $parser = new FilterParser($properties);
+
+        $gt = $parser->parse('not > 5')->toRaw();
+        $this->assertSame('5', $gt['bool']['must'][0]['range']['not']['gt']);
+
+        $lt = $parser->parse('not < 10')->toRaw();
+        $this->assertSame('10', $lt['bool']['must'][0]['range']['not']['lt']);
+    }
+
+    /** @withoutCluster */
+    public function test_invalid_clause_handler_does_not_emit_duplicate_parse_error(): void
+    {
+        $properties = new NewProperties;
+        $properties->number('price');
+
+        $parser = new FilterParser($properties, throwOnError: false);
+        $query = $parser->parse('missing:val')->toRaw();
+
+        $this->assertArrayHasKey('match_none', $query['bool']['must'][0]);
+        $this->assertSame([
+            [
+                'message' => 'Field missing does not exist.',
+                'field' => 'missing',
+            ],
+        ], $parser->errors());
     }
 
     /** @withoutCluster */
@@ -4051,9 +4126,6 @@ class FilterParserCorrectnessTest extends \PHPUnit\Framework\TestCase
             [
                 'message' => 'Field nope does not exist.',
                 'field' => 'nope',
-            ],
-            [
-                'message' => "Filter string 'nope:*' couldn't be parsed.",
             ],
         ], $parser->errors());
     }

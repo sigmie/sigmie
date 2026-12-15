@@ -118,7 +118,7 @@ class Number extends Type
     private static function fitsUnsignedLong(int|float|string $value): bool
     {
         if (is_float($value)) {
-            return $value >= 0 && floor($value) === $value && $value <= 2.0 ** 64;
+            return $value >= 0 && floor($value) === $value && $value < 2.0 ** 64;
         }
 
         $digits = ltrim((string) $value, '0');
@@ -137,9 +137,13 @@ class Number extends Type
             return false;
         }
 
+        if (is_float($value)) {
+            return $value >= -(2.0 ** 63) && $value < 2.0 ** 63;
+        }
+
         $magnitude = abs((float) $value);
-        if (! is_string($value) || $magnitude !== 2.0 ** 63) {
-            return $magnitude <= 2.0 ** 63;
+        if ($magnitude !== 2.0 ** 63) {
+            return $magnitude < 2.0 ** 63;
         }
 
         // Doubles round both limits to 2^63. Compare the 19 integral decimal digits.

@@ -20,12 +20,17 @@ use Sigmie\Base\Contracts\ElasticsearchConnection;
 use Sigmie\Base\Contracts\ElasticsearchRequest;
 use Sigmie\Base\Contracts\ElasticsearchResponse;
 use Sigmie\Base\Contracts\SearchEngine;
+use Sigmie\Base\Drivers\Elasticsearch;
 use Sigmie\Base\Http\Responses\Search as SearchResponse;
 use Sigmie\Enums\SearchEngineType;
+use Sigmie\Enums\VectorSimilarity;
 use Sigmie\Mappings\Contracts\Type as TypeContract;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Mappings\Types\BaseVector;
 use Sigmie\Mappings\Types\NestedVector;
+use Sigmie\Mappings\Types\Number;
+use Sigmie\Mappings\Types\OpenSearchNestedVector;
+use Sigmie\Parse\SortParser;
 use Sigmie\Query\Aggregations\Enums\CalendarInterval;
 use Sigmie\Query\NewQuery;
 use Sigmie\Query\Queries\Query;
@@ -765,5 +770,216 @@ class SigmieAnalyticsToolAddressedTest extends TestCase
         $steps = json_decode(json_decode($funnel[1], true)['steps'], true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame('price"usd', $metrics[1]['field']);
         $this->assertSame("order\\state:'a'", $steps[0]['filter']);
+    }
+
+    public function test_nested_base_filters_narrow_nested_items_in_analytics_aggregations(): void
+    {
+        $props = new NewProperties;
+        $props->date('created_at');
+        $props->nested('tickets', function (NewProperties $tickets): void {
+            $tickets->keyword('tenant_id');
+            $tickets->keyword('status');
+            $tickets->number('hours');
+        });
+
+        $capturedBody = null;
+        $connection = new class($capturedBody) implements ElasticsearchConnection
+        {
+            public function __construct(private mixed &$capturedBody) {}
+
+            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
+            {
+                $this->capturedBody = $request->body();
+
+                return new SearchResponse(200, [], json_encode([
+                    'aggregations' => [
+                        'result' => [
+                            'doc_count' => 1,
+                            'nested.tickets' => [
+                                'items' => [
+                                    'metric' => ['value' => 2],
+                                ],
+                            ],
+                        ],
+                    ],
+                ], JSON_THROW_ON_ERROR));
+            }
+
+            public function promise(ElasticsearchRequest $request): Promise
+            {
+                throw new RuntimeException('unused');
+            }
+
+            public function driver(): SearchEngine
+            {
+                return new Elasticsearch;
+            }
+
+            public function isServerless(): bool
+            {
+                return false;
+            }
+        };
+
+        $index = new class($connection, $props) extends SigmieIndex
+        {
+            public function __construct(private ElasticsearchConnection $conn, private NewProperties $props) {}
+
+            public function name(): string
+            {
+                return 'accounts';
+            }
+
+            public function properties(): NewProperties
+            {
+                return $this->props;
+            }
+
+            public function analytics(string $dateField, ?DateTimeInterface $from = null, ?DateTimeInterface $to = null): Analytics
+            {
+                return new Analytics(new NewQuery($this->conn, $this->name()), $this->props, $dateField, $from, $to);
+            }
+        };
+
+        $tool = new SigmieAnalyticsTool($index, baseFilters: "tickets.tenant_id:'tenant-a'");
+        $result = $tool->result(new Request([
+            'widget' => 'kpi',
+            'date_field' => 'created_at',
+            'metric' => 'sum',
+            'field' => 'tickets.hours',
+            'filters' => "tickets.status:'open'",
+            'from' => '2026-01-01',
+            'to' => '2026-01-02',
+        ]));
+
+        $this->assertSame(2, $result['value']);
+        $itemsFilter = $capturedBody['aggs']['result']['aggs']['nested.tickets']['aggs']['items']['filter'] ?? null;
+        $this->assertNotNull($itemsFilter);
+        $encoded = json_encode($itemsFilter, JSON_THROW_ON_ERROR);
+        $this->assertStringContainsString('tenant-a', $encoded);
+        $this->assertStringContainsString('open', $encoded);
+    }
+
+    public function test_mixed_html_and_plain_text_highlights_escape_plain_text_without_spoofing(): void
+    {
+        $props = new NewProperties;
+        $props->title('title');
+        $props->html('body');
+
+        $capturedBody = null;
+        $connection = new class($capturedBody) implements ElasticsearchConnection
+        {
+            public function __construct(private mixed &$capturedBody) {}
+
+            public function __invoke(ElasticsearchRequest $request): ElasticsearchResponse
+            {
+                $body = $request->body();
+                $this->capturedBody = $body[1] ?? $body;
+                $pre = $this->capturedBody['highlight']['fields']['title']['pre_tags'][0];
+                $post = $this->capturedBody['highlight']['fields']['title']['post_tags'][0];
+
+                return new SearchResponse(200, [], json_encode([
+                    'responses' => [[
+                        'hits' => [
+                            'total' => ['value' => 1, 'relation' => 'eq'],
+                            'hits' => [[
+                                '_id' => 'doc-1',
+                                '_score' => 1.0,
+                                '_source' => [
+                                    'title' => '<script>alert(1)</script> <mark>spoof</mark> red shoes',
+                                    'body' => '<p>red shoes</p>',
+                                ],
+                                'highlight' => [
+                                    'title' => ['<script>alert(1)</script> <mark>spoof</mark> red '.$pre.'shoes'.$post],
+                                    'body' => ['<p>red <mark>shoes</mark></p>'],
+                                ],
+                                'inner_hits' => [
+                                    'top' => [
+                                        'hits' => [
+                                            'hits' => [[
+                                                '_id' => 'doc-2',
+                                                '_source' => ['title' => '<b>bold</b> shoes'],
+                                                'highlight' => [
+                                                    'title' => ['<b>bold</b> '.$pre.'shoes'.$post],
+                                                ],
+                                            ]],
+                                        ],
+                                    ],
+                                ],
+                            ]],
+                        ],
+                    ]],
+                ], JSON_THROW_ON_ERROR));
+            }
+
+            public function promise(ElasticsearchRequest $request): Promise
+            {
+                throw new RuntimeException('unused');
+            }
+
+            public function driver(): SearchEngine
+            {
+                return new Elasticsearch;
+            }
+
+            public function isServerless(): bool
+            {
+                return false;
+            }
+        };
+
+        $response = (new NewSearch($connection))
+            ->index('products')
+            ->properties($props)
+            ->queryString('shoes')
+            ->highlighting(['title', 'body'], '<mark>', '</mark>')
+            ->get();
+
+        $this->assertSame('default', $capturedBody['highlight']['encoder']);
+        $this->assertNotSame('<mark>', $capturedBody['highlight']['fields']['title']['pre_tags'][0]);
+        $this->assertSame('<mark>', $capturedBody['highlight']['fields']['body']['pre_tags'][0]);
+
+        $hit = $response->json('hits')[0];
+        $this->assertSame(
+            '&lt;script&gt;alert(1)&lt;/script&gt; &lt;mark&gt;spoof&lt;/mark&gt; red <mark>shoes</mark>',
+            $hit['highlight']['title'][0],
+        );
+        $this->assertSame('<p>red <mark>shoes</mark></p>', $hit['highlight']['body'][0]);
+        $this->assertSame(
+            '&lt;b&gt;bold&lt;/b&gt; <mark>shoes</mark>',
+            $hit['inner_hits']['top']['hits']['hits'][0]['highlight']['title'][0],
+        );
+    }
+
+    public function test_geo_script_sort_places_missing_points_last_in_descending_order(): void
+    {
+        $props = new NewProperties;
+        $props->geoPoint('order');
+
+        $sort = (new SortParser($props))->parse('order[10,20]:km:desc');
+        $source = $sort[0]['_script']['script']['source'];
+
+        $this->assertStringContainsString('params.ascending ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY', $source);
+    }
+
+    public function test_opensearch_nested_vector_cosine_script_clamps_non_negative_scores(): void
+    {
+        $vector = new OpenSearchNestedVector('embedding', dims: 4, similarity: VectorSimilarity::Cosine);
+        $queries = $vector->vectorQueries([1.0, 0.0, 0.0, 0.0], 5, new \Sigmie\Query\Queries\Compound\Boolean);
+        $raw = $queries[0]->toRaw();
+
+        $this->assertSame(
+            'Math.max(0.0, cosineSimilarity(params.query_vector, doc[params.field]) + 1.0)',
+            $raw['nested']['query']['function_score']['script_score']['script']['source'],
+        );
+    }
+
+    public function test_number_fits_mapping_rejects_out_of_range_power_of_two_floats(): void
+    {
+        $this->assertFalse(Number::fitsMapping('long', 2.0 ** 63));
+        $this->assertTrue(Number::fitsMapping('long', -(2.0 ** 63)));
+        $this->assertTrue(Number::fitsMapping('long', 9223372036854774784.0));
+        $this->assertFalse(Number::fitsMapping('unsigned_long', 2.0 ** 64));
+        $this->assertTrue(Number::fitsMapping('unsigned_long', 18446744073709549568.0));
     }
 }

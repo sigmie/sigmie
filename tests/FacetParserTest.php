@@ -260,6 +260,21 @@ class FacetParserTest extends TestCase
         );
     }
 
+    /** @test @withoutCluster */
+    public function nested_brace_clauses_with_or_preserve_precedence(): void
+    {
+        $properties = new NewProperties;
+        $properties->nested('items', function (NewProperties $items): void {
+            $items->keyword('color');
+            $items->keyword('size');
+            $items->keyword('brand');
+        });
+
+        $parsed = (new FacetParser($properties))->parseFilterString('items:{color:red OR color:blue} items:{size:L AND brand:nike}');
+
+        $this->assertSame('(items:{color:red OR color:blue} AND items:{size:L AND brand:nike})', $parsed);
+    }
+
     public function test_spaces_around_a_range_operator_in_a_facet_filter_are_ignored(): void
     {
         $properties = new NewProperties;

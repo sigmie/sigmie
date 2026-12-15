@@ -253,16 +253,28 @@ abstract class AbstractSearchBuilder implements SearchBuilder
         $type = $this->semanticSearch && $elasticsearch ? 'unified' : 'plain';
 
         foreach ($this->highlight as $fieldName) {
+            if ($this->properties->get($fieldName) instanceof HTML) {
+                $markup = true;
+
+                break;
+            }
+        }
+
+        $escapeTags = $this->highlightEscapeTags($markup);
+
+        foreach ($this->highlight as $fieldName) {
             $field = $this->properties->get($fieldName);
-            $markup = $markup || $field instanceof HTML;
             $prefixField = $field instanceof Text ? $field->indexedPrefixName() : null;
             $names = $field?->names() ?? [$fieldName];
+            [$preTag, $postTag] = ! $field instanceof HTML && $escapeTags !== null
+                ? $escapeTags
+                : [$this->highlightPrefix, $this->highlightSuffix];
 
             foreach ($names as $name) {
                 $fields[$name] = [
                     'type' => $type,
-                    'pre_tags' => [$this->highlightPrefix],
-                    'post_tags' => [$this->highlightSuffix],
+                    'pre_tags' => [$preTag],
+                    'post_tags' => [$postTag],
                     'fragment_size' => 150,
                     'number_of_fragments' => 3,
                     'no_match_size' => 150,
@@ -281,7 +293,8 @@ abstract class AbstractSearchBuilder implements SearchBuilder
             'no_match_size' => 100,
             // A fragment is HTML: the prefix and suffix wrap each match. The stored text around
             // them is escaped, or markup in a document would run in the page that shows it. An
-            // html() field stores markup, and the engine has one encoder for a whole request.
+            // html() field stores markup, and the engine has one encoder for a whole request;
+            // non-HTML fields in a mixed request use sentinel tags and are escaped on response.
             'encoder' => $markup ? 'default' : 'html',
             // Without it one field longer than index.highlight.max_analyzed_offset fails the whole
             // search. Both engines reject a value above the index setting, so this is its default:
@@ -289,6 +302,16 @@ abstract class AbstractSearchBuilder implements SearchBuilder
             ($elasticsearch ? 'max_analyzed_offset' : 'max_analyzer_offset') => 1_000_000,
             'fields' => object_map($fields),
         ];
+    }
+
+    /**
+     * Sentinel pre/post tags used on non-HTML fields when an HTML field forces `'encoder' => 'default'`.
+     *
+     * @return array{0: string, 1: string}|null
+     */
+    protected function highlightEscapeTags(bool $markup): ?array
+    {
+        return null;
     }
 
     public function highlighting(array $attributes, string $prefix, string $suffix): static
