@@ -343,6 +343,7 @@ class IndexAddressedTest extends TestCase
     {
         $cluster = new FakeLifecycleCluster;
         $cluster->seedIndex('movies_old', aliases: ['movies' => ['is_write_index' => true]]);
+
         $swapped = false;
         $cluster->intercept(function (string $method, string $path, array $body) use (&$swapped, $cluster): ?array {
             if ($method === 'POST' && $path === '/_aliases') {
@@ -1480,6 +1481,7 @@ class IndexAddressedTest extends TestCase
 
         $index = new AliasedIndex('movies_old', 'movies');
         $index->setElasticsearchConnection($cluster);
+
         $updated = $index->update(fn ($update) => $update->serverless(true));
 
         $this->assertSame(['refresh_interval' => '1s'], $bodies[0]);
