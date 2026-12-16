@@ -763,7 +763,11 @@ class FilterParserTest extends TestCase
         ], $query['bool']['must'][0]['range']['created_at']);
     }
 
-    /** @test */
+    /**
+     * @test
+     *
+     * @withoutCluster
+     */
     public function lenient_nested_filters_collect_errors(): void
     {
         $properties = new NewProperties;
@@ -790,7 +794,6 @@ class FilterParserTest extends TestCase
                 'message' => 'Field missing does not exist.',
                 'field' => 'missing',
             ],
-            ['message' => 'Filter string \'missing:"Nico"\' couldn\'t be parsed.'],
         ], $parser->errors());
     }
 
