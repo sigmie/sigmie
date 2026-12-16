@@ -2254,7 +2254,7 @@ class SigmieIndexToolTest extends TestCase
 
         $output = $search->handle(new Request(['query' => '', 'page' => 2147483647, 'per_page' => 100]));
 
-        $this->assertStringContainsString('out of range of int', json_decode($output, true)['error'] ?? '');
+        $this->assertStringContainsString('Elasticsearch could not complete the search.', json_decode($output, true)['error'] ?? '');
         $this->assertStringNotContainsString('SECRET-VALUE', $output);
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Sigmie\Testing;
 
+use InvalidArgumentException;
 use PHPUnit\Framework\Assert;
 use Sigmie\Helpers\ImageHelper;
 
@@ -40,7 +41,17 @@ class FakeClipApi extends FakeEmbeddingsApi
             'items' => $payload,
         ];
 
-        return parent::batchEmbed($payload);
+        $this->batchEmbedCalls[] = $payload;
+
+        foreach ($payload as $item) {
+            $modality = is_array($item) && is_string($item['modality'] ?? null) ? $item['modality'] : null;
+
+            if ($modality === 'image' && ! $this->isImageSource((string) ($item['text'] ?? ''))) {
+                throw new InvalidArgumentException('Expected an HTTP(S) image URL, image data URI, or base64-encoded image.');
+            }
+        }
+
+        return $this->embedPayload($payload);
     }
 
     private function recordInput(string $text, int $dimensions, ?string $modality = null): void
