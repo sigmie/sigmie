@@ -204,7 +204,7 @@ class SortParser extends Parser
             'script' => [
                 'source' => <<<'PAINLESS'
                     def points = doc[params.field];
-                    if (points.size() == 0) return Double.POSITIVE_INFINITY;
+                    if (points.size() == 0) return params.ascending ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
                     double best = params.ascending ? Double.POSITIVE_INFINITY : 0.0;
                     for (def point : points) {
                         double a = Math.sin(Math.toRadians(point.lat - params.lat) / 2);

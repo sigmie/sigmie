@@ -14,6 +14,7 @@ use Sigmie\Mappings\Types\Date;
 use Sigmie\Mappings\Types\DateTime;
 use Sigmie\Mappings\Types\GeoPoint;
 use Sigmie\Mappings\Types\Keyword;
+use Sigmie\Mappings\Types\Nested;
 use Sigmie\Mappings\Types\Number;
 use Sigmie\Mappings\Types\Price;
 use Sigmie\Mappings\Types\Text;
@@ -182,32 +183,19 @@ class QueryRecipe
             }
         }
 
-        $aggregated = [
-            ...array_map(
-                fn (string $key): string => trim((string) ($template[$key] ?? '')),
-                ['field', 'bucket_field', 'group_by', 'row_field', 'col_field', 'id_field', 'cohort_field'],
-            ),
-            ...csv_fields((string) ($template['group_by_fields'] ?? '')),
-        ];
-
-        foreach ($aggregated as $field) {
-            if ($mapping->get($field)?->nestedPath() !== null) {
-                throw new InvalidArgumentException(sprintf('Query recipe field [%s] must be outside nested documents.', $field));
-            }
-        }
-
         $widget = (string) ($template['widget'] ?? '');
         $metric = (string) ($template['metric'] ?? '');
-        $field = (string) ($template['field'] ?? '');
+        $metricField = (string) ($template['field'] ?? '');
+        $groupByFields = csv_fields((string) ($template['group_by_fields'] ?? ''));
 
         if ($widget === 'geo') {
-            $this->requireFieldType($fields, $field, ['geo'], 'field');
+            $this->requireFieldType($fields, $metricField, ['geo'], 'field');
         } elseif ($widget === 'percentiles') {
-            $this->requireFieldType($fields, $field, ['number', 'date'], 'field');
+            $this->requireFieldType($fields, $metricField, ['number', 'date'], 'field');
         } elseif (in_array($widget, ['distribution', 'stats'], true)) {
-            $this->requireFieldType($fields, $field, ['number'], 'field');
-        } elseif ($field !== '' && ($metric !== '' && $metric !== 'count')) {
-            $this->requireFieldType($fields, $field, $this->metricFieldTypes($metric), 'field');
+            $this->requireFieldType($fields, $metricField, ['number'], 'field');
+        } elseif ($metricField !== '' && ($metric !== '' && $metric !== 'count')) {
+            $this->requireFieldType($fields, $metricField, $this->metricFieldTypes($metric), 'field');
         }
 
         if (($template['bucket_field'] ?? '') !== '') {
@@ -229,8 +217,6 @@ class QueryRecipe
                 $this->requireFieldType($fields, $field, ['date'], $key);
             }
         }
-
-        $groupByFields = csv_fields((string) ($template['group_by_fields'] ?? ''));
 
         $groupTypes = $widget === 'union_breakdown' ? ['keyword', 'text', 'number', 'boolean'] : self::TERM_FIELD_TYPES;
         foreach ($groupByFields as $field) {
@@ -255,6 +241,7 @@ class QueryRecipe
             $this->validateSort($properties, (string) $template['hit_sort'], 'hit_sort', true);
         }
 
+        $groupedMetricFields = [];
         if ($widget === 'grouped_metrics') {
             $metrics = json_decode((string) ($template['metrics'] ?? ''), true);
             if (! is_array($metrics)) {
@@ -272,6 +259,7 @@ class QueryRecipe
                 if ($groupedMetricName === 'count') {
                     if ($field !== '') {
                         $this->requireField($fields, $field, 'metrics.field');
+                        $groupedMetricFields[] = $field;
                     }
 
                     continue;
@@ -279,6 +267,62 @@ class QueryRecipe
 
                 $types = $this->metricFieldTypes($groupedMetricName);
                 $this->requireFieldType($fields, $field, $types, 'metrics.field');
+                $groupedMetricFields[] = $field;
+            }
+        }
+
+        $aggregated = [
+            ...array_map(
+                fn (string $key): string => trim((string) ($template[$key] ?? '')),
+                ['field', 'bucket_field', 'group_by', 'row_field', 'col_field', 'id_field', 'cohort_field'],
+            ),
+            ...$groupByFields,
+            ...$groupedMetricFields,
+        ];
+
+        foreach ($aggregated as $aggregatedField) {
+            if ($aggregatedField === '') {
+                continue;
+            }
+
+            $nestedPath = $mapping->get($aggregatedField)?->nestedPath();
+            if ($nestedPath !== null && $mapping->get($nestedPath)?->nestedPath() !== null) {
+                throw new InvalidArgumentException(sprintf('Query recipe field [%s] is in nested documents inside other nested documents.', $aggregatedField));
+            }
+        }
+
+        $nestedPaths = array_values(array_filter(
+            $mapping->fieldsOfType(Nested::class)->keys(),
+            fn (string $path): bool => $mapping->get($path)?->nestedPath() === null,
+        ));
+        $scopes = new Scopes($nestedPaths);
+
+        if (in_array($widget, ['multi_breakdown', 'union_breakdown'], true) && $groupByFields !== [] && ! $scopes->share(...$groupByFields)) {
+            throw new InvalidArgumentException(sprintf('Query recipe %s group_by_fields [%s] must be in the same documents.', $widget, implode(', ', $groupByFields)));
+        }
+
+        if ($widget === 'grouped_trend') {
+            $groupBy = trim((string) ($template['group_by'] ?? ''));
+            $measured = ($metric === '' || $metric === 'count') && $metricField === '' ? $dateField : $metricField;
+            if ($groupBy !== '' && $scopes->rejoins($groupBy, $dateField, $measured)) {
+                throw new InvalidArgumentException(sprintf('Query recipe grouped_trend field [%s] cannot rejoin the nested items of group_by [%s].', $measured, $groupBy));
+            }
+        }
+
+        if ($widget === 'heatmap') {
+            $rowField = trim((string) ($template['row_field'] ?? ''));
+            $colField = trim((string) ($template['col_field'] ?? ''));
+            $measured = ($metric === '' || $metric === 'count') && $metricField === '' ? $dateField : $metricField;
+            if ($rowField !== '' && $colField !== '' && $scopes->rejoins($rowField, $colField, $measured)) {
+                throw new InvalidArgumentException(sprintf('Query recipe heatmap field [%s] cannot rejoin the nested items of row_field [%s].', $measured, $rowField));
+            }
+        }
+
+        if ($widget === 'retention') {
+            $cohortField = trim((string) ($template['cohort_field'] ?? ''));
+            $idField = trim((string) ($template['id_field'] ?? ''));
+            if ($cohortField !== '' && $idField !== '' && $scopes->rejoins($cohortField, $dateField, $idField)) {
+                throw new InvalidArgumentException(sprintf('Query recipe retention id_field [%s] cannot rejoin the nested items of cohort_field [%s].', $idField, $cohortField));
             }
         }
 

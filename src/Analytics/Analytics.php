@@ -82,6 +82,14 @@ class Analytics implements MultiSearchable
     protected array $filterQueries = [];
 
     /**
+     * Additional independent filter strings (e.g. server-controlled baseFilters) that must also
+     * narrow nested items in {@see scopes()} without being concatenated with user {@see $filters}.
+     *
+     * @var list<string>
+     */
+    protected array $scopeFilters = [];
+
+    /**
      * The filter string of each widget, by widget name.
      *
      * @var array<string, string>
@@ -169,10 +177,17 @@ class Analytics implements MultiSearchable
     /**
      * AND a hard query clause into every widget's filter context, alongside the string filters().
      * Mirrors NewSearch::filterQuery() for callers composing a query object instead of the DSL.
+     * When the clause came from a filter DSL string (such as server-controlled baseFilters), pass
+     * $filterString so nested widgets also narrow their nested items to that scope.
      */
-    public function filterQuery(QueryClause $query): static
+    public function filterQuery(QueryClause $query, ?string $filterString = null): static
     {
         $this->filterQueries[] = $query;
+
+        if ($filterString !== null && $filterString !== '') {
+            $this->scopeFilters[] = $filterString;
+        }
+
         $this->compiledSearch = null;
 
         return $this;
@@ -227,6 +242,7 @@ class Analytics implements MultiSearchable
     public function timezone(string $timeZone): static
     {
         $this->timeZone = $timeZone;
+        $this->compiledSearch = null;
 
         return $this->period instanceof Period ? $this->range($this->period) : $this;
     }
@@ -493,13 +509,27 @@ class Analytics implements MultiSearchable
 
         $sort = trim_text($sort);
 
-        if (preg_match('/\s/u', $sort) === 1) {
+        if ($sort === '') {
+            return null;
+        }
+
+        $normalized = preg_replace_callback('/\[[^\[\]]*\]/u', fn (array $m): string => preg_replace('/\s+/u', '', $m[0]), $sort) ?? $sort;
+
+        if (preg_match('/\s/u', $normalized) === 1) {
             throw new InvalidArgumentException('Table sort must contain exactly one field.');
         }
 
         [$field, $direction] = array_pad(explode(':', $sort, 2), 2, 'desc');
 
         if (! in_array($field, ['_score', '_doc'], true) && ! str_contains($field, '[')) {
+            if ($field === '') {
+                throw new InvalidArgumentException(sprintf('Invalid table sort [%s].', $sort));
+            }
+
+            if (! in_array($direction, ['asc', 'desc'], true)) {
+                throw new InvalidArgumentException(sprintf('Unsupported table sort direction [%s].', $direction));
+            }
+
             $this->resolvedProperties ??= $this->properties->get();
 
             if (! $this->resolvedProperties->get($field) instanceof Type) {
@@ -788,7 +818,7 @@ class Analytics implements MultiSearchable
             $this->resolvedProperties->fieldsOfType(Nested::class)->keys(),
             fn (string $path): bool => $this->resolvedProperties->get($path)?->nestedPath() === null,
         ));
-        $filters = array_filter([$this->filters, $widgetFilter], fn (string $filter): bool => $filter !== '');
+        $filters = array_filter([...$this->scopeFilters, $this->filters, $widgetFilter], fn (string $filter): bool => $filter !== '');
         $parser = new FilterParser($this->resolvedProperties);
 
         $items = [];

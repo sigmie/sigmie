@@ -286,13 +286,29 @@ class FilterParser extends Parser
         }
 
         $boolean = new Boolean;
+        $unconstrained = false;
+        $startConstraints = $this->facetConstraints;
 
         foreach ($groups as $group) {
             $before = $this->facetConstraints;
             $alternative = $this->parseAndGroup($group, $depth);
-            if (! isset($this->facetField) || $this->facetConstraints > $before) {
-                $boolean->should()->query($alternative);
+            if (isset($this->facetField) && $this->facetConstraints === $before) {
+                $unconstrained = true;
+
+                continue;
             }
+
+            $boolean->should()->query($alternative);
+        }
+
+        if ($unconstrained) {
+            // An OR with an unconstrained (MatchAll) branch matches every document.
+            // Keep facetConstraints unchanged so an enclosing group also treats it as unconstrained.
+            $this->facetConstraints = $startConstraints;
+            $matchAll = new Boolean;
+            $matchAll->must()->matchAll();
+
+            return $matchAll;
         }
 
         return $boolean;
@@ -330,7 +346,7 @@ class FilterParser extends Parser
         $expr = trim($expr);
 
         // A leading NOT (case-insensitive) followed by whitespace or a group.
-        if (preg_match('/^not(?=[\s(])(?!\s*:)/i', $expr)) {
+        if (preg_match('/^not(?=[\s(])(?!\s*[:.<>])/i', $expr)) {
             $errors = count($this->errors);
             $query = $this->parseFactor(substr($expr, 3), $depth + 1);
 
@@ -707,11 +723,15 @@ class FilterParser extends Parser
 
         ksort($groups, SORT_STRING);
         $queries = [];
+        $errors = [];
         try {
             foreach ($groups as $scope => $expressions) {
                 $this->nestedFacetPath = (string) $scope;
                 $queries[$scope] = $this->facetFilterMasked($field, implode(' AND ', $expressions));
+                array_push($errors, ...$this->errors);
             }
+
+            $this->errors = $errors;
         } finally {
             $this->nestedFacetPath = null;
         }
@@ -835,6 +855,7 @@ class FilterParser extends Parser
         // to the right handler.
         $field = self::FIELD_PATH;
         $operand = self::OPERAND;
+        $errorsBefore = count($this->errors);
 
         $query = match (1) {
             preg_match('/^'.$field.':\{.*\}$/su', $string) => $this->handleNested($string),
@@ -856,7 +877,9 @@ class FilterParser extends Parser
             return $query;
         }
 
-        $this->handleError(sprintf("Filter string '%s' couldn't be parsed.", $this->shown($string)));
+        if (count($this->errors) === $errorsBefore) {
+            $this->handleError(sprintf("Filter string '%s' couldn't be parsed.", $this->shown($string)));
+        }
 
         return new MatchNone;
     }

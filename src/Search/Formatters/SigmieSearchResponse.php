@@ -92,15 +92,27 @@ class SigmieSearchResponse extends AbstractFormatter
     protected function formatHtmlHighlights(array $hit): array
     {
         $tags = $this->search->highlightTags;
-        if ($tags === null || $tags[0] === '' || $tags[1] === '') {
+        $escapeTags = $this->search->highlightEscapeTags;
+        if ($tags === null) {
             return $hit;
         }
 
         foreach ($hit['highlight'] ?? [] as $field => $fragments) {
             $type = $this->properties->get((string) $field);
             if ($type instanceof HTML) {
+                if ($tags[0] !== '' && $tags[1] !== '') {
+                    $hit['highlight'][$field] = array_map(
+                        fn (string $fragment): string => $type->formatHighlight($fragment, ...$tags),
+                        $fragments,
+                    );
+                }
+
+                continue;
+            }
+
+            if ($escapeTags !== null) {
                 $hit['highlight'][$field] = array_map(
-                    fn (string $fragment): string => $type->formatHighlight($fragment, ...$tags),
+                    fn (string $fragment): string => $this->escapeHighlightFragment($fragment, $escapeTags, $tags),
                     $fragments,
                 );
             }
@@ -113,6 +125,33 @@ class SigmieSearchResponse extends AbstractFormatter
         }
 
         return $hit;
+    }
+
+    /**
+     * @param  array{0: string, 1: string}  $escapeTags
+     * @param  array{0: string, 1: string}  $tags
+     */
+    protected function escapeHighlightFragment(string $fragment, array $escapeTags, array $tags): string
+    {
+        [$preSentinel, $postSentinel] = $escapeTags;
+        [$prefix, $suffix] = $tags;
+        $pattern = '/('.preg_quote($preSentinel, '/').'|'.preg_quote($postSentinel, '/').')/';
+        $parts = preg_split($pattern, $fragment, -1, PREG_SPLIT_DELIM_CAPTURE);
+
+        if ($parts === false) {
+            return htmlspecialchars($fragment, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, 'UTF-8');
+        }
+
+        $result = '';
+        foreach ($parts as $part) {
+            $result .= match ($part) {
+                $preSentinel => $prefix,
+                $postSentinel => $suffix,
+                default => htmlspecialchars($part, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, 'UTF-8'),
+            };
+        }
+
+        return $result;
     }
 
     public function autocompletion(): array

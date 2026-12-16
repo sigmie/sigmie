@@ -59,7 +59,7 @@ class OpenSearchNestedVector extends TypesNested implements Type
         $innerProductScore = $dotProduct."\nreturn product < 0 ? 1 / (1 - product) : product + 1;";
 
         return match ($similarity) {
-            VectorSimilarity::Cosine => 'cosineSimilarity(params.query_vector, doc[params.field]) + 1.0',
+            VectorSimilarity::Cosine => 'Math.max(0.0, cosineSimilarity(params.query_vector, doc[params.field]) + 1.0)',
             VectorSimilarity::Euclidean => '1 / (1 + Math.sqrt(l2Squared(params.query_vector, doc[params.field])))',
             VectorSimilarity::DotProduct => $this->autoNormalizeVector
                 ? $dotProduct."\nreturn Math.max(0.0, product + 1);"

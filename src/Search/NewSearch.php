@@ -351,8 +351,28 @@ class NewSearch extends AbstractSearchBuilder implements LazyIterableQuery, Mult
     public function highlighting(array $attributes, string $prefix, string $suffix): static
     {
         $this->searchContext->highlightTags = [$prefix, $suffix];
+        $this->searchContext->highlightEscapeTags = null;
 
         return parent::highlighting($attributes, $prefix, $suffix);
+    }
+
+    protected function highlightEscapeTags(bool $markup): ?array
+    {
+        if (! $markup) {
+            $this->searchContext->highlightEscapeTags = null;
+
+            return null;
+        }
+
+        if ($this->searchContext->highlightEscapeTags === null) {
+            $token = bin2hex(random_bytes(8));
+            $this->searchContext->highlightEscapeTags = [
+                sprintf("\u{E000}sigmie_pre_%s\u{E001}", $token),
+                sprintf("\u{E000}sigmie_post_%s\u{E001}", $token),
+            ];
+        }
+
+        return $this->searchContext->highlightEscapeTags;
     }
 
     public function size(int $size = 20): static

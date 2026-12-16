@@ -33,6 +33,12 @@ trait ScopesToBaseFilters
             throw new MalformedBaseFilter($parseException->getMessage(), previous: $parseException);
         }
 
+        if ($builder instanceof Analytics) {
+            $builder->filterQuery($scope, $this->baseFilters);
+
+            return;
+        }
+
         $builder->filterQuery($scope);
     }
 }

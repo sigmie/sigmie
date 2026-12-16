@@ -20,8 +20,10 @@ class Histogram extends Bucket
      */
     public static function dense(array $buckets, int|float|null $interval): Generator
     {
+        $origin = $buckets !== [] ? $buckets[array_key_first($buckets)]['key'] : null;
+
         if ($interval !== null && $buckets !== []) {
-            $span = ($buckets[array_key_last($buckets)]['key'] - $buckets[array_key_first($buckets)]['key']) / $interval;
+            $span = ($buckets[array_key_last($buckets)]['key'] - $origin) / $interval;
 
             if ($span >= self::MAX_DENSE_BUCKETS) {
                 throw new InvalidArgumentException(sprintf(
@@ -33,10 +35,10 @@ class Histogram extends Bucket
 
         $next = null;
         foreach ($buckets as $bucket) {
-            $step = $interval === null ? null : (int) round($bucket['key'] / $interval);
+            $step = $interval === null ? null : (int) round(($bucket['key'] - $origin) / $interval);
             // Elasticsearch keys an empty bucket as its step times the interval, in doubles.
             for (; $next !== null && $next < $step; $next++) {
-                yield [(float) ($next * $interval), null];
+                yield [(float) ($origin + $next * $interval), null];
             }
 
             yield [$bucket['key'], $bucket];

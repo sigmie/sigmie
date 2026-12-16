@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Sigmie\Analytics\Widgets;
 
+use DateTimeImmutable;
 use DateTimeInterface;
+use DateTimeZone;
 use InvalidArgumentException;
 use Sigmie\Analytics\Enums\Metric;
 use Sigmie\Query\Aggregations\Enums\CalendarInterval;
@@ -66,7 +68,7 @@ class Retention extends Widget
                 'cohort' => $cohort['key_as_string'],
                 'size' => $this->scopes->read($cohort, $this->cohortField, $this->idField)['size']['value'] ?? 0,
                 'periods' => (new Collection($this->scopes->read($cohort, $this->cohortField, $this->dateField)['periods']['buckets'] ?? []))
-                    ->filter(fn (array $bucket): bool => $bucket['key'] >= $cohort['key'])
+                    ->filter(fn (array $bucket): bool => $this->bucketAtOrAfterCohort($bucket, $cohort))
                     ->map(fn (array $bucket): array => [
                         'label' => $bucket['key_as_string'],
                         'value' => $this->scopes->read($bucket, $this->dateField, $this->idField)['users']['value'] ?? 0,
@@ -74,5 +76,26 @@ class Retention extends Widget
                     ->values(),
             ])->toArray(),
         ];
+    }
+
+    private function bucketAtOrAfterCohort(array $bucket, array $cohort): bool
+    {
+        if ($this->cohortTimeZone === $this->timeZone) {
+            return $bucket['key'] >= $cohort['key'];
+        }
+
+        return $this->wallClockMillis($bucket['key'], $this->timeZone) >= $this->wallClockMillis($cohort['key'], $this->cohortTimeZone);
+    }
+
+    private function wallClockMillis(int|float $epochMillis, ?string $timeZone): int|float
+    {
+        if ($timeZone === null) {
+            return $epochMillis;
+        }
+
+        $seconds = (int) floor($epochMillis / 1000);
+        $offset = (new DateTimeZone($timeZone))->getOffset(new DateTimeImmutable('@'.$seconds));
+
+        return $epochMillis + $offset * 1000;
     }
 }

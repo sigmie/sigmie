@@ -140,7 +140,12 @@ class SearchCorrectnessTest extends TestCase
         $raw = $parser->facetFilter($brand, 'NOT (brand:acme) AND color:red')->toRaw();
         $this->assertStringNotContainsString('must_not', json_encode($raw));
         $raw = $parser->facetFilter($brand, 'brand:acme OR color:red')->toRaw();
-        $this->assertStringNotContainsString('match_all', json_encode($raw));
+        $this->assertArrayHasKey('match_all', $raw['bool']['must'][0]);
+        $this->assertArrayNotHasKey('should', $raw['bool']);
+        $raw = $parser->facetFilter($brand, '(brand:acme AND color:blue) OR color:red')->toRaw();
+        $this->assertCount(2, $raw['bool']['should']);
+        $this->assertStringNotContainsString('"acme"', json_encode($raw));
+        $this->assertStringContainsString('"blue"', json_encode($raw));
         $this->assertStringContainsString('"red"', json_encode($raw));
     }
 
