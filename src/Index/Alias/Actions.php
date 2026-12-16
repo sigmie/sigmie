@@ -71,6 +71,8 @@ trait Actions
         bool $markRetired = false,
         ?string $sourceMarker = null,
         ?string $fillRouting = null,
+        ?string $copyAlias = null,
+        ?string $finishAlias = null,
     ): void {
         if ($oldAlias !== null && $oldAlias !== $alias && $this->aliasIndices($alias) !== []) {
             throw AliasAlreadyExists::forAlias($alias);
@@ -121,15 +123,30 @@ trait Actions
             $removes[] = ['remove' => ['index' => $to, 'alias' => $pendingAlias, 'must_exist' => true]];
         }
 
-        $this->applyAliasActions($alias, [
+        if ($copyAlias !== null) {
+            $removes[] = ['remove' => ['index' => $to, 'alias' => $copyAlias, 'must_exist' => true]];
+        }
+
+        $actions = [
             ...$removes,
             ['add' => ['index' => $to, 'alias' => $alias, 'is_write_index' => $writeIndex, ...($aliasSettings ?? [])]],
-            ...($markRetired ? array_map(fn (string $index): array => ['add' => [
-                'index' => $index,
-                'alias' => $this->retiredAlias($to),
-                'is_hidden' => true,
-            ]], $from) : []),
-        ]);
+        ];
+
+        if ($finishAlias !== null) {
+            $actions[] = ['add' => ['index' => $to, 'alias' => $finishAlias, 'is_hidden' => true]];
+        }
+
+        if ($markRetired) {
+            foreach ($from as $index) {
+                $actions[] = ['add' => [
+                    'index' => $index,
+                    'alias' => $this->retiredAlias($to),
+                    'is_hidden' => true,
+                ]];
+            }
+        }
+
+        $this->applyAliasActions($alias, $actions);
     }
 
     private function comparableSettings(array $settings): string

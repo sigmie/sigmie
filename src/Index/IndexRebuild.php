@@ -126,26 +126,38 @@ class IndexRebuild
         $retired = $alreadyPromoted ? ($this->startedOn ?? []) : $current;
         $this->deleteRetiredIndices($retired, $this->name, retry: $alreadyPromoted);
         $promoted = $this->promotedIndex($this->alias, $this->name);
-        $this->restoreMetadataBlocks($this->name, $this->deferredBlocks);
+        $this->restoreMetadataBlocks($this->name, $this->deferredBlocks, $promoted->raw);
 
         return $promoted;
     }
 
     public function abort(): void
     {
+        $pending = self::pendingAlias($this->name);
         $aborted = '.sigmie-rebuild-aborted-'.hash('sha256', $this->name);
 
         try {
             $this->applyAliasActions($this->alias, [
-                ['remove' => ['index' => $this->name, 'alias' => self::pendingAlias($this->name), 'must_exist' => true]],
+                ['remove' => ['index' => $this->name, 'alias' => $pending, 'must_exist' => true]],
                 ['add' => ['index' => $this->name, 'alias' => $aborted, 'is_hidden' => true]],
             ]);
         } catch (ElasticsearchException $elasticsearchException) {
-            if ($elasticsearchException->json('type') === 'index_not_found_exception') {
+            $type = $elasticsearchException->json('type');
+            if ($type === 'index_not_found_exception') {
                 return;
             }
 
-            if ($elasticsearchException->json('type') !== 'aliases_not_found_exception') {
+            $reason = (string) (
+                $elasticsearchException->json('json.error.root_cause.0.reason')
+                ?? $elasticsearchException->json('json.error.reason')
+                ?? $elasticsearchException->json('reason')
+                ?? ''
+            );
+            $missingPending = $type === 'aliases_not_found_exception'
+                || ($type === 'resource_not_found_exception'
+                    && str_contains($reason, sprintf('required alias [%s] does not exist', $pending)));
+
+            if (! $missingPending) {
                 throw $elasticsearchException;
             }
 

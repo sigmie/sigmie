@@ -50,10 +50,13 @@ class NewIndex
     use UsesApis;
 
     /** Blocks that stop the copy into a new index, so they apply after it. */
-    public const ACCESS_BLOCKS = ['blocks.read', 'blocks.write', 'blocks.read_only_allow_delete', ...self::METADATA_BLOCKS];
+    public const ACCESS_BLOCKS = ['blocks.read', 'blocks.write', ...self::METADATA_BLOCKS];
 
     /** Elasticsearch also rejects alias changes under these, so they apply after the alias moves. */
-    public const METADATA_BLOCKS = ['blocks.read_only', 'blocks.metadata'];
+    public const METADATA_BLOCKS = ['blocks.read_only', 'blocks.read_only_allow_delete', 'blocks.metadata'];
+
+    /** Mapping _meta key holding blocking update recovery state. */
+    public const UPDATE_RECORD = '_sigmie_update';
 
     private static string $lastClockReading = '';
 

@@ -142,7 +142,7 @@ class Mappings implements MappingsInterface
         unset($raw['_meta']);
 
         $schema = $meta[self::FIELD_DEFINITIONS] ?? null;
-        unset($meta[self::FIELD_DEFINITIONS]);
+        unset($meta[self::FIELD_DEFINITIONS], $meta[NewIndex::UPDATE_RECORD]);
         foreach (($schema['version'] ?? null) === 1 ? $schema['fields'] : [] as $definition) {
             $path = $definition['path'];
             $field = $properties->get($path);

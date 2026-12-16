@@ -6,13 +6,16 @@ namespace Sigmie\Index;
 
 use Carbon\Carbon;
 use RuntimeException;
+use Sigmie\Base\APIs\Count;
 use Sigmie\Base\APIs\Reindex;
 use Sigmie\Base\Contracts\ElasticsearchConnection;
 use Sigmie\Base\ElasticsearchException;
+use Throwable;
 
 class IndexUpdateTask
 {
     use Actions;
+    use Count;
     use Reindex;
 
     protected string $task;
@@ -84,20 +87,95 @@ class IndexUpdateTask
             throw new RuntimeException('Packed index update is missing its task ID.');
         }
 
-        return new static(
+        $source = self::requirePackedName($packed, 'source');
+        $dest = self::requirePackedName($packed, 'dest');
+        $oldAlias = self::requirePackedName($packed, 'old_alias');
+        $newAlias = self::requirePackedName($packed, 'new_alias');
+
+        if ($source === $dest
+            || mb_strtolower($source, 'UTF-8') !== $source
+            || mb_strtolower($dest, 'UTF-8') !== $dest
+            || in_array($oldAlias, [$source, $dest], true)
+            || in_array($newAlias, [$source, $dest], true)) {
+            throw new RuntimeException('Packed update requires distinct physical indices and separate aliases.');
+        }
+
+        $ownsUpdateLock = $packed['owns_update_lock'] ?? false;
+        if (! is_bool($ownsUpdateLock)) {
+            throw new RuntimeException('Invalid packed update lock ownership.');
+        }
+
+        $requestedReplicas = $packed['requested_replicas'] ?? null;
+        if ($requestedReplicas !== null) {
+            if (is_int($requestedReplicas) && $requestedReplicas >= 0) {
+                // Valid non-negative integer.
+            } elseif (is_string($requestedReplicas) && preg_match('/^\d+$/D', $requestedReplicas) === 1) {
+                $requestedReplicas = (int) $requestedReplicas;
+            } else {
+                throw new RuntimeException('Invalid update replica count.');
+            }
+        }
+
+        $requestedRefresh = $packed['requested_refresh'] ?? null;
+        if ($requestedRefresh !== null) {
+            if (is_int($requestedRefresh)) {
+                $requestedRefresh = (string) $requestedRefresh;
+            } elseif (! is_string($requestedRefresh)) {
+                throw new RuntimeException('Invalid packed update refresh interval.');
+            }
+        }
+
+        $deferredBlocks = $packed['deferred_blocks'] ?? [];
+        if (! is_array($deferredBlocks) || ! array_is_list($deferredBlocks)) {
+            throw new RuntimeException('Invalid packed update deferred blocks.');
+        }
+
+        foreach ($deferredBlocks as $block) {
+            if (! is_string($block) || ! in_array($block, NewIndex::ACCESS_BLOCKS, true)) {
+                throw new RuntimeException('Invalid packed update deferred blocks.');
+            }
+        }
+
+        $sourceWasWriteBlocked = $packed['source_was_write_blocked'] ?? false;
+        if (! is_bool($sourceWasWriteBlocked)) {
+            throw new RuntimeException('Invalid packed update write block state.');
+        }
+
+        $finalPipeline = $packed['final_pipeline'] ?? null;
+        if ($finalPipeline !== null && ! is_string($finalPipeline)) {
+            throw new RuntimeException('Invalid packed update final pipeline.');
+        }
+
+        $instance = new static(
             $connection,
-            $packed['source'],
-            $packed['dest'],
-            $packed['old_alias'],
-            $packed['new_alias'],
-            $packed['requested_replicas'],
-            $packed['requested_refresh'] ?? null,
+            $source,
+            $dest,
+            $oldAlias,
+            $newAlias,
+            $requestedReplicas,
+            $requestedRefresh,
             $task,
-            $packed['deferred_blocks'] ?? [],
-            $packed['source_was_write_blocked'] ?? false,
-            $packed['final_pipeline'] ?? null,
-            $packed['owns_update_lock'] ?? false,
+            $deferredBlocks,
+            $sourceWasWriteBlocked,
+            $finalPipeline,
+            $ownsUpdateLock,
         );
+        $instance->assertLiteralName($source);
+        $instance->assertLiteralName($dest);
+        $instance->assertUpdateAliasName($oldAlias);
+        $instance->assertUpdateAliasName($newAlias);
+
+        return $instance;
+    }
+
+    private static function requirePackedName(array $packed, string $key): string
+    {
+        $value = $packed[$key] ?? null;
+        if (! is_string($value) || $value === '') {
+            throw new RuntimeException('Update task is missing an index or alias name.');
+        }
+
+        return $value;
     }
 
     private function taskStatus(): array
@@ -107,7 +185,10 @@ class IndexUpdateTask
         } catch (ElasticsearchException $elasticsearchException) {
             // A missing result can reappear on retry. Reopening writes before
             // then would let finish() promote a copy made before those writes.
-            if ($elasticsearchException->json('completed') === true || $elasticsearchException->json('json.completed') === true) {
+            $payload = $elasticsearchException->json('completed') === true
+                ? $elasticsearchException->toRaw()
+                : ($elasticsearchException->json('json.completed') === true ? $elasticsearchException->json('json') : null);
+            if (is_array($payload) && $this->matchesReindexTask($payload, $this->source, $this->dest)) {
                 $this->restoreSourceWrites();
             }
 
@@ -119,12 +200,16 @@ class IndexUpdateTask
         }
 
         if ($status['completed']) {
+            if (! $this->matchesReindexTask($status, $this->source, $this->dest)) {
+                throw new RuntimeException('Completed reindex task does not match the packed physical indices.');
+            }
+
             try {
                 $this->assertReindexSucceeded($status['response'] ?? null);
-            } catch (RuntimeException $elasticsearchException) {
+            } catch (RuntimeException $runtimeException) {
                 $this->restoreSourceWrites();
 
-                throw $elasticsearchException;
+                throw $runtimeException;
             }
         }
 
@@ -139,12 +224,120 @@ class IndexUpdateTask
             return;
         }
 
-        // A competing successful update may already have removed the source.
-        if (! $this->sourceWasWriteBlocked && $this->indexExists($this->source)) {
-            $source = new AliasedIndex($this->source, $this->oldAlias);
-            $source->setElasticsearchConnection($this->elasticsearchConnection);
-            $source->enableWrite();
+        if (! $this->sourceWasWriteBlocked) {
+            $this->restoreExternalWrites();
         }
+    }
+
+    private function restoreExternalWrites(): void
+    {
+        $owner = $this->externalOwnerAlias($this->task, $this->dest);
+        $lock = $this->updateLock($this->source);
+        $index = $this->getIndex($this->source);
+        if (! $index instanceof Index || $index->name !== $this->source) {
+            return;
+        }
+
+        $aliases = $index->raw['aliases'] ?? null;
+        if (! is_array($aliases)) {
+            throw new RuntimeException('Expected source index aliases.');
+        }
+
+        $claimed = count($aliases) === 3
+            && array_key_exists($owner, $aliases)
+            && array_key_exists($lock, $aliases);
+
+        if (! array_key_exists($this->oldAlias, $aliases)
+            || (! $claimed && (count($aliases) !== 1 || ! $this->isWriteBlocked($index->raw ?? [])))) {
+            return;
+        }
+
+        if (! $claimed) {
+            // The source is distinct from every managed update's destination.
+            // Reserving its lock here prevents a managed job from blocking writes
+            // between the ownership check and the settings change.
+            $this->claimExternalLock($owner, $this->source, $lock);
+        }
+
+        $this->indexAPICall($owner.'/_settings', 'PUT', ['index' => ['blocks.write' => false]]);
+        $this->applyAliasActions($owner, [
+            ['remove' => ['index' => $this->source, 'alias' => $owner, 'must_exist' => true]],
+            ['remove' => ['index' => $this->source, 'alias' => $lock, 'must_exist' => true]],
+        ]);
+    }
+
+    private function claimExternalPromotion(): string
+    {
+        $owner = $this->externalOwnerAlias($this->task, $this->dest);
+        $lock = $this->updateLock($this->source);
+        $destination = $this->getIndex($this->dest);
+        if (! $destination instanceof Index || $destination->name !== $this->dest) {
+            throw new RuntimeException('Packed update destination is not a physical index.');
+        }
+
+        $aliases = $destination->raw['aliases'] ?? null;
+        if (! is_array($aliases)) {
+            throw new RuntimeException('Expected destination index aliases.');
+        }
+
+        $claimed = count($aliases) === 1 && (($aliases[$lock]['is_write_index'] ?? false) === true);
+        if (! $claimed && $aliases !== []) {
+            throw new RuntimeException('Packed update destination already serves an alias.');
+        }
+
+        $sources = $this->checkRetirementSources(
+            [$this->source],
+            $this->oldAlias,
+            copyDocuments: true,
+            owner: $claimed ? $owner : null,
+        );
+        if (! $this->isWriteBlocked($sources[$this->source] ?? [])) {
+            throw new RuntimeException('Source writes must stay blocked until an external update is promoted.');
+        }
+
+        if (! $claimed) {
+            $this->refreshIndex($this->dest);
+            $sourceCount = $this->countAPICall($this->source)->json('count');
+            $destCount = $this->countAPICall($this->dest)->json('count');
+            if (! is_int($sourceCount) || ! is_int($destCount) || $sourceCount !== $destCount) {
+                throw new RuntimeException('External reindex did not copy the full source document count.');
+            }
+
+            $this->claimExternalLock($owner, $this->dest, $lock);
+
+            try {
+                $rechecked = $this->checkRetirementSources(
+                    [$this->source],
+                    $this->oldAlias,
+                    copyDocuments: false,
+                    owner: $owner,
+                );
+                if (! $this->isWriteBlocked($rechecked[$this->source] ?? [])) {
+                    throw new RuntimeException('Source writes reopened before the external update could claim its lock.');
+                }
+            } catch (Throwable $throwable) {
+                try {
+                    $this->applyAliasActions($owner, [
+                        ['remove' => ['index' => $this->source, 'alias' => $owner, 'must_exist' => true]],
+                        ['remove' => ['index' => $this->dest, 'alias' => $lock, 'must_exist' => true]],
+                    ]);
+                } catch (Throwable) {
+                    // Best-effort cleanup so the source lock never leaks on post-claim rejection.
+                }
+
+                throw $throwable;
+            }
+        }
+
+        return $owner;
+    }
+
+    private function claimExternalLock(string $owner, string $lockIndex, string $lock): void
+    {
+        $this->applyAliasActions($owner, [
+            ['add' => ['index' => $this->source, 'alias' => $owner, 'is_hidden' => true]],
+            ['add' => ['index' => $lockIndex, 'alias' => $lock, 'is_hidden' => true, 'is_write_index' => true]],
+        ]);
     }
 
     public function isCompleted(): bool
@@ -165,17 +358,21 @@ class IndexUpdateTask
                 throw new RuntimeException('Index update is not completed.');
             }
 
+            $marker = $this->ownsUpdateLock
+                ? $this->updateSourceAlias($this->dest)
+                : $this->claimExternalPromotion();
+            $lock = $this->updateLock($this->source);
+
             // A promotion retry must still have the original write block.
             $this->restoreReindexSettings($this->dest, $this->requestedReplicas, $this->requestedRefresh, $this->deferredBlocks, $this->finalPipeline);
-            $marker = $this->ownsUpdateLock ? $this->updateSourceAlias($this->dest) : null;
             try {
                 $this->moveAlias(
                     $this->newAlias, [$this->source], $this->dest, $this->oldAlias,
-                    pendingAlias: $this->ownsUpdateLock ? $this->updateLock($this->source) : null,
+                    pendingAlias: $lock,
                     markRetired: true, sourceMarker: $marker,
                 );
             } catch (ElasticsearchException $exception) {
-                if ($marker !== null && $exception->getCode() === 404 && ! $this->indexExists($marker)) {
+                if ($this->ownsUpdateLock && $exception->getCode() === 404 && ! $this->indexExists($marker)) {
                     $this->releaseUpdate($this->source, $this->dest, $this->sourceWasWriteBlocked);
                 }
 
@@ -185,7 +382,7 @@ class IndexUpdateTask
 
         $this->deleteRetiredIndices([$this->source], $this->dest, retry: $alreadyPromoted);
         $promoted = $this->promotedIndex($this->newAlias, $this->dest);
-        $this->restoreMetadataBlocks($this->dest, $this->deferredBlocks);
+        $this->restoreMetadataBlocks($this->dest, $this->deferredBlocks, $promoted->raw);
 
         return $promoted;
     }
@@ -217,7 +414,8 @@ class IndexUpdateTask
                 }
 
                 $this->deleteRetiredIndices([$this->source], $this->dest, retry: true);
-                $this->restoreMetadataBlocks($this->dest, $this->deferredBlocks);
+                $promoted = $this->promotedIndex($this->newAlias, $this->dest);
+                $this->restoreMetadataBlocks($this->dest, $this->deferredBlocks, $promoted->raw);
 
                 return;
             }

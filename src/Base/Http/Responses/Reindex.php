@@ -23,6 +23,14 @@ class Reindex extends ElasticsearchResponse
             return;
         }
 
+        $type = $result['failures'][0]['cause']['type']
+            ?? $result['error']['type']
+            ?? $payload['error']['type']
+            ?? (($result['version_conflicts'] ?? 0) > 0 ? 'version_conflict_engine_exception' : null);
+        if (! isset($payload['type']) && is_string($type)) {
+            $payload['type'] = $type;
+        }
+
         throw new ElasticsearchException($payload, $result['failures'][0]['status'] ?? $httpCode);
     }
 }
