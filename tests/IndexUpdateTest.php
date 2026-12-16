@@ -95,7 +95,7 @@ class IndexUpdateTest extends TestCase
         try {
             $status = $this->indexAPICall('_tasks/'.$task->pack()['task'].'?wait_for_completion=true&timeout=30s', 'GET');
             $this->assertTrue($status->json('completed'));
-            $source->delete();
+            $this->indexAPICall($source->name, 'DELETE');
             $this->indexAPICall($source->name, 'PUT', [
                 'settings' => ['number_of_replicas' => 0],
                 'aliases' => [$alias => ['is_write_index' => true]],
@@ -630,6 +630,7 @@ class IndexUpdateTest extends TestCase
             $this->assertSame($source->name, $this->sigmie->index($other)?->name);
         } finally {
             $pending?->abort();
+            $this->indexAPICall($source->name.'/_alias/'.$other, 'DELETE');
             $this->sigmie->index($alias)?->delete();
         }
     }

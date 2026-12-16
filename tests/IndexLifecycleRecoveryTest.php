@@ -1035,4 +1035,50 @@ class IndexLifecycleRecoveryTest extends TestCase
             $this->assertSame('Source max_result_window must be positive.', $runtimeException->getMessage());
         }
     }
+
+    public function test_blocking_update_surfaces_failure_type_on_async_reindex_version_conflict(): void
+    {
+        $cluster = new FakeLifecycleCluster;
+        $cluster->seedIndex('source', aliases: ['movies' => ['is_write_index' => true]], count: 2);
+        $cluster->intercept(function (string $method, string $path, array $body) use ($cluster): ?array {
+            if ($method === 'POST' && $path === '/_reindex') {
+                $dest = (string) ($body['dest']['index'] ?? '');
+                $cluster->tasks['node:conflict'] = [
+                    'completed' => true,
+                    'task' => [
+                        'action' => 'indices:data/write/reindex',
+                        'description' => sprintf('reindex from [source] to [%s]', $dest),
+                    ],
+                    'response' => [
+                        'timed_out' => false,
+                        'version_conflicts' => 1,
+                        'failures' => [[
+                            'status' => 409,
+                            'cause' => [
+                                'type' => 'version_conflict_engine_exception',
+                                'reason' => 'document already exists',
+                            ],
+                        ]],
+                    ],
+                ];
+
+                return ['task' => 'node:conflict'];
+            }
+
+            return null;
+        });
+
+        $index = new AliasedIndex('source', 'movies');
+        $index->setElasticsearchConnection($cluster);
+
+        try {
+            $index->update(fn (UpdateIndex $update): UpdateIndex => $update);
+            $this->fail('Expected version_conflict_engine_exception.');
+        } catch (ElasticsearchException $elasticsearchException) {
+            $this->assertSame(409, $elasticsearchException->getCode());
+            $this->assertSame('version_conflict_engine_exception', $elasticsearchException->json('type'));
+            $this->assertSame(['source'], array_keys($cluster->indices));
+            $this->assertSame('false', $cluster->indices['source']['settings']['index']['blocks']['write'] ?? null);
+        }
+    }
 }
