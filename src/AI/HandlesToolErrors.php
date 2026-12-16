@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Sigmie\AI;
 
+use Psr\Http\Client\ClientExceptionInterface;
 use Sigmie\Base\ElasticsearchException;
+use Sigmie\SigmieIndex;
 use Throwable;
 
 /**
@@ -34,9 +36,21 @@ trait HandlesToolErrors
         }
     }
 
+    protected function hasRestrictedAccess(): bool
+    {
+        if (isset($this->baseFilters) && is_string($this->baseFilters) && trim($this->baseFilters) !== '') {
+            return true;
+        }
+
+        return isset($this->index)
+            && $this->index instanceof SigmieIndex
+            && $this->index->exceptFromTools() !== [];
+    }
+
     protected function toolErrorMessage(Throwable $e): string
     {
         $reason = trim($e->getMessage());
+        $restricted = $this->hasRestrictedAccess();
 
         // Elasticsearch errors often arrive as a JSON body — surface the human-readable reason.
         $decoded = json_decode($reason, true);
@@ -48,14 +62,20 @@ trait HandlesToolErrors
 
             $cluster = $decoded['json']['error'] ?? $decoded['error'] ?? null;
 
-            $surfaced = is_array($cluster) ? ($cluster['root_cause'][0]['reason'] ?? $cluster['reason'] ?? null) : $cluster;
-
-            if (is_string($surfaced) && $surfaced !== '') {
-                // A parse error quotes the request body, which holds the base filter.
-                $reason = (string) preg_replace('/\s*at \[Source: .*\z/s', '', $surfaced);
-            } elseif ($e instanceof ElasticsearchException) {
+            if ($restricted && ($e instanceof ElasticsearchException || $e instanceof ClientExceptionInterface || $cluster !== null)) {
                 $reason = 'Elasticsearch could not complete the search.';
+            } else {
+                $surfaced = is_array($cluster) ? ($cluster['root_cause'][0]['reason'] ?? $cluster['reason'] ?? null) : $cluster;
+
+                if (is_string($surfaced) && $surfaced !== '') {
+                    // A parse error quotes the request body, which holds the base filter.
+                    $reason = (string) preg_replace('/\s*at \[Source: .*\z/s', '', $surfaced);
+                } elseif ($e instanceof ElasticsearchException) {
+                    $reason = 'Elasticsearch could not complete the search.';
+                }
             }
+        } elseif ($restricted && ($e instanceof ElasticsearchException || $e instanceof ClientExceptionInterface)) {
+            $reason = 'Elasticsearch could not complete the search.';
         }
 
         return $reason." Check the field names and the filter/sort syntax in this tool's description, then try again.";

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Sigmie\Testing;
 
+use InvalidArgumentException;
 use PHPUnit\Framework\Assert;
 use Sigmie\Helpers\ImageHelper;
 
@@ -28,7 +29,8 @@ class FakeClipApi extends FakeEmbeddingsApi
     {
         $imagesBefore = count($this->imageEmbedCalls);
         foreach ($payload as $item) {
-            $this->recordInput((string) ($item['text'] ?? ''), batch_dimensions($item, null) ?? $this->defaultDimensions());
+            $modality = is_array($item) && is_string($item['modality'] ?? null) ? $item['modality'] : null;
+            $this->recordInput((string) ($item['text'] ?? ''), batch_dimensions($item, null) ?? $this->defaultDimensions(), $modality);
         }
 
         $images = count($this->imageEmbedCalls) - $imagesBefore;
@@ -39,12 +41,28 @@ class FakeClipApi extends FakeEmbeddingsApi
             'items' => $payload,
         ];
 
-        return parent::batchEmbed($payload);
+        $this->batchEmbedCalls[] = $payload;
+
+        foreach ($payload as $item) {
+            $modality = is_array($item) && is_string($item['modality'] ?? null) ? $item['modality'] : null;
+
+            if ($modality === 'image' && ! $this->isImageSource((string) ($item['text'] ?? ''))) {
+                throw new InvalidArgumentException('Expected an HTTP(S) image URL, image data URI, or base64-encoded image.');
+            }
+        }
+
+        return $this->embedPayload($payload);
     }
 
-    private function recordInput(string $text, int $dimensions): void
+    private function recordInput(string $text, int $dimensions, ?string $modality = null): void
     {
-        if ($this->isImageSource($text)) {
+        $isImage = match ($modality) {
+            'image' => true,
+            'text' => false,
+            default => $this->isImageSource($text),
+        };
+
+        if ($isImage) {
             $this->imageEmbedCalls[] = ['source' => $text, 'dimensions' => $dimensions];
 
             return;
@@ -164,10 +182,6 @@ class FakeClipApi extends FakeEmbeddingsApi
 
     protected function embeddingText(string $source): string
     {
-        if (ImageHelper::isFilePath($source)) {
-            $source = ImageHelper::toBase64(ImageHelper::fetchImageContent($source));
-        }
-
         if (! $this->isImageSource($source)) {
             return $source;
         }
@@ -193,7 +207,7 @@ class FakeClipApi extends FakeEmbeddingsApi
     }
 
     /**
-     * Check if a string is likely an image source
+     * Check if a string is likely an image source (HTTP(S) URL or base64 image).
      */
     protected function isImageSource(string $text): bool
     {
@@ -201,10 +215,6 @@ class FakeClipApi extends FakeEmbeddingsApi
             return true;
         }
 
-        if (ImageHelper::isBase64($text)) {
-            return true;
-        }
-
-        return ImageHelper::isFilePath($text);
+        return ImageHelper::isBase64($text);
     }
 }

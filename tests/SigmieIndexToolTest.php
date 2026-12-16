@@ -2254,7 +2254,7 @@ class SigmieIndexToolTest extends TestCase
 
         $output = $search->handle(new Request(['query' => '', 'page' => 2147483647, 'per_page' => 100]));
 
-        $this->assertStringContainsString('out of range of int', json_decode($output, true)['error'] ?? '');
+        $this->assertStringContainsString('Elasticsearch could not complete the search.', json_decode($output, true)['error'] ?? '');
         $this->assertStringNotContainsString('SECRET-VALUE', $output);
     }
 
@@ -3226,5 +3226,179 @@ class SigmieIndexToolTest extends TestCase
         $this->assertInstanceOf(stdClass::class, $values, $json);
         $this->assertSame(4, $values->{'0'});
         $this->assertSame(3, $values->{'1'});
+    }
+
+    /**
+     * @test
+     *
+     * @withoutCluster
+     */
+    public function search_refuses_private_fields_in_matches(): void
+    {
+        $props = new NewProperties;
+        $props->name('title');
+        $props->nested('private_notes', function (NewProperties $nested): void {
+            $nested->text('body');
+        });
+        $props->nested('sections', function (NewProperties $nested): void {
+            $nested->text('text');
+            $nested->text('internal_note');
+        });
+
+        $index = $this->capturingIndex($props, except: ['private_notes', 'sections.internal_note']);
+        $tool = new SigmieIndexTool($index);
+
+        foreach (['private_notes', 'private_notes.body', 'sections.internal_note:5'] as $matches) {
+            $decoded = json_decode($tool->handle(new Request(['query' => 'secret', 'matches' => $matches])), true);
+
+            $this->assertArrayHasKey('error', $decoded, 'Expected error for matches='.$matches);
+            $this->assertStringContainsString('is private', $decoded['error']);
+        }
+
+        // Requesting the public parent nested field remains allowed.
+        $allowed = $tool->result(new Request(['query' => 'solar', 'matches' => 'sections:2']));
+        $this->assertSame(0, $allowed['total']);
+    }
+
+    /**
+     * @test
+     *
+     * @withoutCluster
+     */
+    public function search_excludes_private_fields_from_free_text_query_fields(): void
+    {
+        $props = new NewProperties;
+        $props->name('title');
+        $props->text('secret_notes');
+        $props->nested('private_nested', function (NewProperties $nested): void {
+            $nested->text('text');
+        });
+        $props->nested('sections', function (NewProperties $nested): void {
+            $nested->text('text');
+            $nested->text('internal_note');
+        });
+
+        $capturedBody = null;
+        $connection = $this->createStub(ElasticsearchConnection::class);
+        $index = new class($connection, $props, $capturedBody) extends SigmieIndex
+        {
+            public function __construct(
+                private ElasticsearchConnection $connection,
+                private NewProperties $props,
+                private mixed &$capturedBody,
+            ) {}
+
+            public function name(): string
+            {
+                return 'docs';
+            }
+
+            public function properties(): NewProperties
+            {
+                return $this->props;
+            }
+
+            public function exceptFromTools(): array
+            {
+                return ['secret_notes', 'private_nested', 'sections.internal_note'];
+            }
+
+            public function newSearch(): NewSearch
+            {
+                $captured = &$this->capturedBody;
+
+                $search = new class($this->connection, $captured) extends NewSearch
+                {
+                    public function __construct(
+                        ElasticsearchConnection $connection,
+                        private mixed &$captured,
+                    ) {
+                        parent::__construct($connection);
+                    }
+
+                    public function get(): ResponseFormater
+                    {
+                        $this->captured = $this->makeSearch()->toRaw();
+
+                        $formatter = new SigmieSearchResponse($this->properties);
+                        $formatter->context($this->searchContext)
+                            ->errors([])
+                            ->queryResponseRaw(['hits' => ['total' => ['value' => 0], 'hits' => []]])
+                            ->facetsResponseRaw([]);
+
+                        return $formatter;
+                    }
+                };
+
+                return $search->index('docs')->properties($this->props);
+            }
+        };
+
+        (new SigmieIndexTool($index))->result(new Request(['query' => 'confidential']));
+
+        $encodedQuery = json_encode($capturedBody['query'], JSON_THROW_ON_ERROR);
+        $this->assertStringContainsString('title', $encodedQuery);
+        $this->assertStringContainsString('sections.text', $encodedQuery);
+        $this->assertStringNotContainsString('secret_notes', $encodedQuery);
+        $this->assertStringNotContainsString('private_nested', $encodedQuery);
+        $this->assertStringNotContainsString('internal_note', $encodedQuery);
+    }
+
+    /**
+     * @test
+     *
+     * @withoutCluster
+     */
+    public function scoped_or_private_tools_redact_cluster_root_cause_errors(): void
+    {
+        $props = new NewProperties;
+        $props->name('title');
+        $props->keyword('tenant_id');
+        $props->text('secret');
+
+        $clusterError = new ElasticsearchException([
+            'json' => [
+                'error' => [
+                    'root_cause' => [
+                        ['type' => 'query_shard_exception', 'reason' => 'failed to parse field [tenant_id] for secret-tenant-42'],
+                    ],
+                    'reason' => 'all shards failed',
+                ],
+            ],
+            'request' => ['query' => ['term' => ['tenant_id' => 'secret-tenant-42']]],
+        ], 400);
+
+        $makeThrowingIndex = function (array $except) use ($props, $clusterError): SigmieIndex {
+            $index = $this->createStub(SigmieIndex::class);
+            $index->method('properties')->willReturn($props);
+            $index->method('exceptFromTools')->willReturn($except);
+            $index->method('newSearch')->willThrowException($clusterError);
+
+            return $index;
+        };
+
+        // 1. Active baseFilters redacts root_cause.
+        $baseFiltered = json_decode(
+            (new SigmieIndexTool($makeThrowingIndex([]), baseFilters: "tenant_id:'secret-tenant-42'"))->handle(new Request(['query' => 'x'])),
+            true,
+        )['error'];
+        $this->assertStringStartsWith('Elasticsearch could not complete the search.', $baseFiltered);
+        $this->assertStringNotContainsString('secret-tenant-42', $baseFiltered);
+        $this->assertStringNotContainsString('tenant_id', $baseFiltered);
+
+        // 2. Active exceptFromTools() redacts root_cause even without baseFilters.
+        $privateTool = json_decode(
+            (new SigmieIndexTool($makeThrowingIndex(['secret'])))->handle(new Request(['query' => 'x'])),
+            true,
+        )['error'];
+        $this->assertStringStartsWith('Elasticsearch could not complete the search.', $privateTool);
+        $this->assertStringNotContainsString('secret-tenant-42', $privateTool);
+
+        // 3. Unscoped and without private fields keeps the readable cluster reason.
+        $unscoped = json_decode(
+            (new SigmieIndexTool($makeThrowingIndex([])))->handle(new Request(['query' => 'x'])),
+            true,
+        )['error'];
+        $this->assertStringContainsString('failed to parse field [tenant_id]', $unscoped);
     }
 }

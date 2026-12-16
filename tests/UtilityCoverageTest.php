@@ -333,14 +333,14 @@ class UtilityCoverageTest extends TestCase
         $this->assertSame('image', $image->embeddingsType());
         $this->assertSame([], $image->queries('photo'));
         $this->assertSame([true, ''], $image->validate('photo', 'https://example.com/photo.jpg'));
-        $this->assertSame([false, 'The field photo mapped as image must be a string (URL, base64, or file path)'], $image->validate('photo', 123));
+        $this->assertSame([false, 'The field photo mapped as image must be a string (HTTP(S) URL or base64)'], $image->validate('photo', 123));
         $this->assertSame([false, 'The field photo contains a non-string value in the array'], $image->validate('photo', ['https://example.com/photo.jpg', 123]));
 
         $image->semantic('test-clip', accuracy: 1, dimensions: 128);
 
         $this->assertSame([true, ''], $image->validate('photo', ['https://example.com/photo.jpg']));
         $this->assertSame(
-            [false, 'The field photo contains an invalid image source: not-an-image. Must be a URL, base64 string, or existing file path.'],
+            [false, 'The field photo contains an invalid image source: not-an-image. Must be an HTTP(S) URL or base64 string.'],
             $image->validate('photo', 'not-an-image')
         );
 
@@ -1003,7 +1003,7 @@ class UtilityCoverageTest extends TestCase
         $this->assertSame([false, 'The field location mapped as geo_point must have valid lat and lon coordinates.'], $geoPoint->validate('location', [['lat' => 1.0]]));
         $image->semantic('test-clip');
 
-        $this->assertSame([false, 'The field photo contains an invalid image source: missing. Must be a URL, base64 string, or existing file path.'], $image->validate('photo', ['missing']));
+        $this->assertSame([false, 'The field photo contains an invalid image source: missing. Must be an HTTP(S) URL or base64 string.'], $image->validate('photo', ['missing']));
         $this->assertCount(2, $path->queries('/docs/search'));
         $this->assertSame([], $price->queries('19.99'));
         $this->assertCount(3, $tags->queries('#search'));

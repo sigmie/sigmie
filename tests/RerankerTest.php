@@ -191,6 +191,7 @@ class RerankerTest extends TestCase
             'rerank_scores_returned_hits_without_a_total',
             'rerank_reads_text_through_a_nested_list',
             'test_legacy_rerank_reads_scalar_values_from_text_arrays',
+            'test_rerank_preserves_array_text_without_cv_regex_and_excludes_image_fields',
         ], true);
     }
 
@@ -559,7 +560,7 @@ class RerankerTest extends TestCase
         $this->assertSame(1, $reranked->total());
         $this->assertSame(0.9, $reranked->get()['hits']['hits'][0]['_rerank_score']);
         $this->assertStringContainsString(
-            'Staff Engineer at Sigmie from 2020 to 2024: Built Elasticsearch relevance',
+            'Staff Engineer at Sigmie from 2020 to 2024 in Search: Built Elasticsearch relevance',
             $provider->documents[0]
         );
         $this->assertStringContainsString(
@@ -867,5 +868,37 @@ class RerankerTest extends TestCase
         $hits = (new Reranker($provider, $props->get(), 0.5))->rerank($search, 'book')->hits();
         $this->assertSame(['title: book | ', 'title: guide'], $provider->documents);
         $this->assertSame(['boundary'], array_map(fn ($hit): string => $hit->_id, $hits));
+    }
+
+    public function test_rerank_preserves_array_text_without_cv_regex_and_excludes_image_fields(): void
+    {
+        $props = new NewProperties;
+        $props->text('experience')->semantic(api: 'e', dimensions: 128);
+        $props->image('photo')->semantic(api: 'clip', dimensions: 512);
+
+        $provider = $this->semanticProvider([0.9]);
+        $search = new Search(200, ['Content-Type' => 'application/json'], json_encode([
+            'hits' => [
+                'total' => ['value' => 1],
+                'hits' => [[
+                    '_index' => 'docs',
+                    '_id' => '1',
+                    '_score' => 1,
+                    '_source' => [
+                        'experience' => [
+                            'Staff Engineer at Sigmie from 2020 to 2024 in Berlin: Built search relevance',
+                        ],
+                        'photo' => 'https://example.com/secret-avatar.jpg',
+                    ],
+                ]],
+            ],
+        ], JSON_THROW_ON_ERROR));
+
+        (new Reranker($provider, $props->get()))->rerank($search, 'Berlin');
+
+        $this->assertSame([
+            'experience: Staff Engineer at Sigmie from 2020 to 2024 in Berlin: Built search relevance | ',
+        ], $provider->documents);
+        $this->assertStringNotContainsString('secret-avatar.jpg', $provider->documents[0]);
     }
 }

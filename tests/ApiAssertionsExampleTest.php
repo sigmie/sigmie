@@ -19,6 +19,7 @@ use Sigmie\Base\Http\ElasticsearchResponse;
 use Sigmie\Document\Document;
 use Sigmie\Document\RerankedHit;
 use Sigmie\Enums\CohereInputType;
+use Sigmie\Helpers\ImageHelper;
 use Sigmie\Mappings\NewProperties;
 use Sigmie\Testing\Assert as IndexAssert;
 use Sigmie\Testing\FakeClipApi;
@@ -139,9 +140,9 @@ class ApiAssertionsExampleTest extends TestCase
 
     public function test_clip_records_failed_batch_attempts(): void
     {
-        $batch = [['text' => __FILE__], ['text' => 'caption']];
-        $this->expectException(Exception::class);
-        $this->expectExceptionMessage('File is not a valid image');
+        $batch = [['text' => __FILE__, 'modality' => 'image'], ['text' => 'caption', 'modality' => 'text']];
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Expected an HTTP(S) image URL');
         try {
             $this->clipApi->batchEmbed($batch);
         } finally {
@@ -644,9 +645,16 @@ class ApiAssertionsExampleTest extends TestCase
     /** @test */
     public function clip_rejects_non_image_files(): void
     {
+        try {
+            $this->clipApi->batchEmbed([['text' => __FILE__, 'dims' => 3, 'modality' => 'image']]);
+            $this->fail('Expected explicit image modality to reject a local file path.');
+        } catch (InvalidArgumentException $invalidArgumentException) {
+            $this->assertStringContainsString('Expected an HTTP(S) image URL', $invalidArgumentException->getMessage());
+        }
+
         $this->expectException(Exception::class);
         $this->expectExceptionMessage('File is not a valid image');
-        $this->clipApi->batchEmbed([['text' => __FILE__, 'dims' => 3]]);
+        ImageHelper::dataUriFromTrustedPath(__FILE__);
     }
 
     /** @test */

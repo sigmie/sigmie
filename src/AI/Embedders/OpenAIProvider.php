@@ -24,6 +24,7 @@ class OpenAIProvider implements Embedder
                 'Authorization' => 'Bearer '.$this->apiKey,
                 'Content-Type' => 'application/json',
             ],
+            'timeout' => 60,
         ]);
     }
 

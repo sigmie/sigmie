@@ -8,7 +8,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\RequestOptions;
 use Sigmie\AI\Contracts\RerankApi;
 
-use function Sigmie\Functions\rerank_texts;
+use function Sigmie\Functions\rerank_batches;
 
 class CohereRerankApi implements RerankApi
 {
@@ -30,24 +30,22 @@ class CohereRerankApi implements RerankApi
 
     public function rerank(array $newIndexes, string $query, ?int $topK = null): array
     {
-        if ($newIndexes === [] || $topK === 0) {
-            return [];
-        }
+        return rerank_batches($newIndexes, $topK, 1000, function (array $documents, ?int $limit) use ($query): array {
+            $payload = [
+                'model' => $this->model,
+                'query' => $query,
+                'documents' => $documents,
+            ];
 
-        $payload = [
-            'model' => $this->model,
-            'query' => $query,
-            'documents' => rerank_texts($newIndexes),
-        ];
+            if ($limit !== null) {
+                $payload['top_n'] = $limit;
+            }
 
-        if ($topK !== null) {
-            $payload['top_n'] = $topK;
-        }
+            $response = $this->client->post('/v2/rerank', [
+                RequestOptions::JSON => $payload,
+            ]);
 
-        $response = $this->client->post('/v2/rerank', [
-            RequestOptions::JSON => $payload,
-        ]);
-
-        return ApiResponse::rerank($response, 'results', count($newIndexes));
+            return ApiResponse::rerank($response, 'results', count($documents));
+        });
     }
 }
